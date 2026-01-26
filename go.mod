@@ -1,4 +1,4 @@
-module extend-custom-guild-service
+module extend-discord
 
 go 1.24.0
 

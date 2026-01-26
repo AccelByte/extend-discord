@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Error</title>
+    <link rel="stylesheet" href="{{.BasePath}}/link/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <div class="status-icon error">&#10007;</div>
+            <h1>Something went wrong</h1>
+
+            <p class="description error-text">
+                {{.Message}}
+            </p>
+
+            <p class="note">
+                Please try again or contact support if the problem persists.
+            </p>
+
+            <p class="close-notice">You can close this window and return to Discord.</p>
+        </div>
+    </div>
+</body>
+</html>

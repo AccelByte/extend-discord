@@ -8,9 +8,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"extend-custom-guild-service/pkg/service"
-	"extend-custom-guild-service/pkg/storage"
+	"extend-discord/pkg/admin"
+	"extend-discord/pkg/ags"
+	"extend-discord/pkg/config"
+	"extend-discord/pkg/discord"
+	"extend-discord/pkg/leaderboard"
+	"extend-discord/pkg/rolesync"
+	"extend-discord/pkg/service"
+	"extend-discord/pkg/taskscheduler"
+	"extend-discord/pkg/web"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net"
@@ -26,7 +35,7 @@ import (
 
 	"github.com/AccelByte/accelbyte-go-sdk/services-api/pkg/service/cloudsave"
 
-	"extend-custom-guild-service/pkg/common"
+	"extend-discord/pkg/common"
 
 	"github.com/AccelByte/accelbyte-go-sdk/services-api/pkg/repository"
 
@@ -45,7 +54,8 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
-	pb "extend-custom-guild-service/pkg/pb"
+	pb "extend-discord/pkg/pb"
+	ts "extend-discord/pkg/pb/task_scheduler"
 
 	sdkAuth "github.com/AccelByte/accelbyte-go-sdk/services-api/pkg/utils/auth"
 	prometheusGrpc "github.com/grpc-ecosystem/go-grpc-prometheus"
@@ -152,8 +162,7 @@ func main() {
 	// Configure IAM authorization
 	clientId := configRepo.GetClientId()
 	clientSecret := configRepo.GetClientSecret()
-	err := oauthService.LoginClient(&clientId, &clientSecret)
-	if err != nil {
+	if err := oauthService.LoginClient(&clientId, &clientSecret); err != nil {
 		logger.Error("error unable to login using clientId and clientSecret", "error", err)
 		os.Exit(1)
 	}
@@ -164,10 +173,42 @@ func main() {
 		TokenRepository: tokenRepo,
 	}
 
-	cloudSaveStorage := storage.NewCloudSaveStorage(&adminGameRecordService)
+	// Initialize config manager with CloudSave
+	namespace := common.GetEnv("AB_NAMESPACE", "")
+	if namespace == "" {
+		logger.Error("AB_NAMESPACE environment variable is required")
+		os.Exit(1)
+	}
 
-	// Register Guild Service
-	myServiceServer := service.NewMyServiceServer(tokenRepo, configRepo, refreshRepo, cloudSaveStorage)
+	guildID := common.GetEnv("DISCORD_GUILD_ID", "")
+	if guildID == "" {
+		logger.Error("DISCORD_GUILD_ID environment variable is required")
+		os.Exit(1)
+	}
+
+	cloudSaveClient := config.NewCloudSaveClient(&adminGameRecordService, namespace)
+	configManager := config.NewManager(cloudSaveClient, namespace, guildID, logger)
+
+	if err := configManager.LoadInitial(ctx); err != nil {
+		logger.Error("failed to load config from CloudSave", "error", err)
+		os.Exit(1)
+	}
+
+	// Start config refresh loop
+	configManager.StartRefreshLoop(ctx)
+
+	discordBotToken := common.GetEnv("DISCORD_BOT_TOKEN", "")
+	if discordBotToken == "" {
+		logger.Error("DISCORD_BOT_TOKEN is required for role sync")
+		os.Exit(1)
+	}
+	roleClient := discord.NewRoleClient(discordBotToken)
+	entitlementClient := ags.NewEntitlementClient(tokenRepo, configRepo)
+	statisticsClient := ags.NewStatisticsClient(tokenRepo, configRepo)
+	roleSyncService := rolesync.NewServiceWithStatistics(configManager, configManager, entitlementClient, statisticsClient, roleClient)
+
+	// Register Service
+	myServiceServer := service.NewMyServiceServer(tokenRepo, configRepo, refreshRepo)
 	pb.RegisterServiceServer(s, myServiceServer)
 
 	// Enable gRPC Reflection
@@ -183,10 +224,120 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Initialize AGS IAM client for account linking
+	iamClient := ags.NewIAMClient(tokenRepo, configRepo)
+	logger.Info("AGS IAM client initialized for account linking")
+
+	// Initialize leaderboard service and task scheduler handler
+	leaderboardClient := ags.NewLeaderboardClient(tokenRepo, configRepo)
+	leaderboardService := leaderboard.NewService(
+		leaderboardClient,
+		iamClient,
+		roleClient,
+		configManager,
+		logger,
+	)
+	taskSchedulerHandler := taskscheduler.NewHandler(leaderboardService, logger)
+	ts.RegisterScheduledTaskHandlerServer(s, taskSchedulerHandler)
+	logger.Info("Task scheduler service registered")
+
+	// Initialize admin handler
+	adminAuthService := admin.NewAuthService(tokenRepo, configRepo)
+	adminHandler := admin.NewHandler(adminAuthService, configManager, roleClient, logger)
+	logger.Info("Admin handler initialized", "auth_disabled", adminAuthService.IsAuthDisabled())
+
+	// Initialize Discord interactions handler (optional based on env var)
+	var discordHandler *discord.Handler
+	var linkHandler *discord.LinkHandler
+	var linkAPIHandler *discord.LinkAPIHandler
+	var pageHandler *discord.PageHandler
+
+	discordPublicKey := common.GetEnv("DISCORD_PUBLIC_KEY", "")
+	discordClientID := common.GetEnv("DISCORD_CLIENT_ID", "")
+	discordClientSecret := common.GetEnv("DISCORD_CLIENT_SECRET", "")
+	discordRedirectURI := common.GetEnv("DISCORD_REDIRECT_URI", "")
+	discordStateSecret := common.GetEnv("DISCORD_STATE_SECRET", "change-this-to-a-secure-random-string")
+	abBaseURL := common.GetEnv("AB_BASE_URL", "")
+	launchRedirectBaseURL := strings.TrimRight(abBaseURL, "/") + basePath
+
+	if discordPublicKey != "" {
+		var discordErr error
+		discordHandler, discordErr = discord.NewHandler(discordPublicKey, logger)
+		if discordErr != nil {
+			logger.Error("failed to create Discord handler", "error", discordErr)
+			os.Exit(1)
+		}
+		logger.Info("Discord interactions handler initialized")
+		discordHandler.SetRoleSyncService(roleSyncService, iamClient)
+
+		// Initialize session client and wire versus dependencies
+		sessionClient := ags.NewSessionClient(tokenRepo, configRepo)
+		discordHandler.SetVersusService(sessionClient, roleClient)
+		logger.Info("Discord versus challenge handler initialized")
+
+		// Initialize leaderboard and statistics clients for /rank command
+		leaderboardClient := ags.NewLeaderboardClient(tokenRepo, configRepo)
+		statisticsClient := ags.NewStatisticsClient(tokenRepo, configRepo)
+		discordHandler.SetRankService(leaderboardClient, statisticsClient, configManager.GetRankConfig)
+		logger.Info("Discord rank command handler initialized")
+
+		// Initialize match command handler
+		discordHandler.SetMatchService(configManager.GetMatchConfig)
+		logger.Info("Discord match command handler initialized")
+
+		// Set game launch config getter
+		discordHandler.SetGameLaunchConfigGetter(configManager.GetGameLaunchConfig)
+		discordHandler.SetLaunchRedirectBaseURL(launchRedirectBaseURL)
+		logger.Info("Discord game launch config initialized")
+
+		// Initialize link handler if OAuth credentials are provided
+		if discordClientID != "" && discordClientSecret != "" && discordRedirectURI != "" {
+			linkConfig := &discord.LinkConfig{
+				ClientID:     discordClientID,
+				ClientSecret: discordClientSecret,
+				RedirectURI:  discordRedirectURI,
+				StateSecret:  discordStateSecret,
+				BasePath:     basePath,
+			}
+
+			linkHandler = discord.NewLinkHandler(linkConfig, iamClient, logger)
+			discordHandler.SetLinkHandler(linkHandler)
+			logger.Info("Discord account linking handler initialized")
+
+			// Initialize link API handler
+			linkAPIHandler = discord.NewLinkAPIHandler(iamClient, roleSyncService, logger, discordStateSecret)
+			logger.Info("Discord link API handler initialized")
+
+			// Initialize page handler
+			pageHandler, discordErr = discord.NewPageHandler(basePath, logger)
+			if discordErr != nil {
+				logger.Error("failed to create page handler", "error", discordErr)
+				os.Exit(1)
+			}
+			logger.Info("Discord link page handler initialized")
+		} else {
+			logger.Info("Discord account linking disabled (missing OAuth credentials)")
+		}
+	} else {
+		logger.Info("Discord interactions handler disabled (DISCORD_PUBLIC_KEY not set)")
+	}
+
 	// Start the gRPC-Gateway HTTP server
 	go func() {
 		swaggerDir := "gateway/apidocs" // Path to swagger directory
-		grpcGatewayHTTPServer := newGRPCGatewayHTTPServer(fmt.Sprintf(":%d", grpcGatewayHTTPPort), grpcGateway, logger, swaggerDir)
+		launchRedirectHandler := discord.NewLaunchRedirectHandler(configManager.GetGameLaunchConfig, logger)
+		grpcGatewayHTTPServer := newGRPCGatewayHTTPServer(
+			fmt.Sprintf(":%d", grpcGatewayHTTPPort),
+			grpcGateway,
+			logger,
+			swaggerDir,
+			discordHandler,
+			linkHandler,
+			linkAPIHandler,
+			pageHandler,
+			adminHandler,
+			launchRedirectHandler,
+		)
 		logger.Info("starting gRPC-Gateway HTTP server", "port", grpcGatewayHTTPPort)
 		if err := grpcGatewayHTTPServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("failed to run gRPC-Gateway HTTP server", "error", err)
@@ -262,9 +413,196 @@ func main() {
 
 func newGRPCGatewayHTTPServer(
 	addr string, handler http.Handler, logger *slog.Logger, swaggerDir string,
+	discordHandler *discord.Handler,
+	linkHandler *discord.LinkHandler,
+	linkAPIHandler *discord.LinkAPIHandler,
+	pageHandler *discord.PageHandler,
+	adminHandler *admin.Handler,
+	launchRedirectHandler *discord.LaunchRedirectHandler,
 ) *http.Server {
 	// Create a new ServeMux
 	mux := http.NewServeMux()
+
+	// Register Discord interactions handler BEFORE the catch-all
+	if discordHandler != nil {
+		discordPath := fmt.Sprintf("%s/interactions", basePath)
+		mux.Handle(discordPath, discordHandler)
+		logger.Info("registered Discord interactions endpoint", "path", discordPath)
+	}
+
+	// Register Discord account linking routes
+	if linkHandler != nil {
+		callbackPath := fmt.Sprintf("%s/link/callback", basePath)
+		mux.HandleFunc(callbackPath, linkHandler.HandleCallback)
+		logger.Info("registered Discord link callback endpoint", "path", callbackPath)
+	}
+
+	// Register game launch redirect endpoint
+	if launchRedirectHandler != nil {
+		launchPath := fmt.Sprintf("%s/launch_game", basePath)
+		mux.Handle(launchPath, launchRedirectHandler)
+		logger.Info("registered game launch redirect endpoint", "path", launchPath)
+	}
+
+	if linkAPIHandler != nil {
+		configPath := fmt.Sprintf("%s/link/api/config", basePath)
+		registerPath := fmt.Sprintf("%s/link/api/register", basePath)
+		loginPath := fmt.Sprintf("%s/link/api/login", basePath)
+		sendVerificationCodePath := fmt.Sprintf("%s/link/api/send-verification-code", basePath)
+		verifyEmailPath := fmt.Sprintf("%s/link/api/verify-email", basePath)
+		mux.HandleFunc(configPath, linkAPIHandler.HandleConfig)
+		mux.HandleFunc(registerPath, linkAPIHandler.HandleRegister)
+		mux.HandleFunc(loginPath, linkAPIHandler.HandleLogin)
+		mux.HandleFunc(sendVerificationCodePath, linkAPIHandler.HandleSendVerificationCode)
+		mux.HandleFunc(verifyEmailPath, linkAPIHandler.HandleVerifyEmail)
+		logger.Info("registered Discord link API endpoints", "register", registerPath, "login", loginPath)
+	}
+
+	if pageHandler != nil {
+		// Serve React SPA for /discord/link/* routes
+		linkPath := fmt.Sprintf("%s/link/", basePath)
+		reactFS := web.ReactApp()
+		mux.HandleFunc(linkPath, func(w http.ResponseWriter, r *http.Request) {
+			// Check if the request is for a static asset (has file extension)
+			path := strings.TrimPrefix(r.URL.Path, linkPath)
+			if path == "" {
+				path = "index.html"
+			}
+
+			// Try to serve the file directly
+			file, err := reactFS.(interface {
+				Open(name string) (fs.File, error)
+			}).Open(path)
+			if err == nil {
+				file.Close()
+				http.StripPrefix(linkPath, http.FileServer(http.FS(reactFS))).ServeHTTP(w, r)
+				return
+			}
+
+			// For SPA client-side routing, serve index.html for all other paths
+			indexFile, err := reactFS.(interface {
+				Open(name string) (fs.File, error)
+			}).Open("index.html")
+			if err != nil {
+				http.Error(w, "Not Found", http.StatusNotFound)
+				return
+			}
+			defer indexFile.Close()
+
+			stat, err := indexFile.Stat()
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+
+			http.ServeContent(w, r, "index.html", stat.ModTime(), indexFile.(fs.File).(interface {
+				io.ReadSeeker
+			}).(io.ReadSeeker))
+		})
+		logger.Info("registered React SPA for Discord link pages", "path", linkPath)
+
+		// Keep legacy static files for backward compatibility
+		staticPath := fmt.Sprintf("%s/link/static/", basePath)
+		staticFS := http.FileServer(http.FS(web.Static()))
+		mux.Handle(staticPath, http.StripPrefix(staticPath, staticFS))
+		logger.Info("registered Discord link static files", "path", staticPath)
+	}
+
+	// Register admin routes
+	if adminHandler != nil {
+		adminAuthCheckPath := fmt.Sprintf("%s/admin/api/auth/check", basePath)
+		mux.HandleFunc(adminAuthCheckPath, adminHandler.HandleAuthCheck)
+		logger.Info("registered admin auth check endpoint", "path", adminAuthCheckPath)
+
+		// Config endpoint
+		adminConfigPath := fmt.Sprintf("%s/admin/api/config", basePath)
+		mux.HandleFunc(adminConfigPath, adminHandler.HandleConfig)
+		logger.Info("registered admin config endpoint", "path", adminConfigPath)
+
+		// Role mappings endpoints (handles all methods and sub-paths)
+		adminRoleMappingsPath := fmt.Sprintf("%s/admin/api/role-mappings", basePath)
+		mux.HandleFunc(adminRoleMappingsPath, adminHandler.HandleRoleMappings)
+		mux.HandleFunc(adminRoleMappingsPath+"/", adminHandler.HandleRoleMappings)
+		logger.Info("registered admin role-mappings endpoint", "path", adminRoleMappingsPath)
+
+		// Discord roles endpoint (fetch from Discord API)
+		adminDiscordRolesPath := fmt.Sprintf("%s/admin/api/discord/roles", basePath)
+		mux.HandleFunc(adminDiscordRolesPath, adminHandler.HandleDiscordRoles)
+		logger.Info("registered admin discord roles endpoint", "path", adminDiscordRolesPath)
+
+		// Discord role aliases endpoint (stored config)
+		adminDiscordRoleAliasesPath := fmt.Sprintf("%s/admin/api/discord-role-aliases", basePath)
+		mux.HandleFunc(adminDiscordRoleAliasesPath, adminHandler.HandleDiscordRoleAliases)
+		logger.Info("registered admin discord role aliases endpoint", "path", adminDiscordRoleAliasesPath)
+
+		// Leaderboard post config endpoint
+		adminLeaderboardPostPath := fmt.Sprintf("%s/admin/api/leaderboard-post", basePath)
+		mux.HandleFunc(adminLeaderboardPostPath, adminHandler.HandleLeaderboardPostConfig)
+		logger.Info("registered admin leaderboard post config endpoint", "path", adminLeaderboardPostPath)
+
+		// Rank config endpoint
+		adminRankPath := fmt.Sprintf("%s/admin/api/rank", basePath)
+		mux.HandleFunc(adminRankPath, adminHandler.HandleRankConfig)
+		logger.Info("registered admin rank config endpoint", "path", adminRankPath)
+
+		// Match config endpoint
+		adminMatchPath := fmt.Sprintf("%s/admin/api/match", basePath)
+		mux.HandleFunc(adminMatchPath, adminHandler.HandleMatchConfig)
+		logger.Info("registered admin match config endpoint", "path", adminMatchPath)
+
+		// Game launch config endpoint
+		adminGameLaunchPath := fmt.Sprintf("%s/admin/api/game-launch", basePath)
+		mux.HandleFunc(adminGameLaunchPath, adminHandler.HandleGameLaunchConfig)
+		logger.Info("registered admin game launch config endpoint", "path", adminGameLaunchPath)
+
+		// Statistics role mappings endpoints
+		adminStatsRoleMappingsPath := fmt.Sprintf("%s/admin/api/statistics-role-mappings", basePath)
+		mux.HandleFunc(adminStatsRoleMappingsPath, adminHandler.HandleStatisticsRoleMappings)
+		mux.HandleFunc(adminStatsRoleMappingsPath+"/", adminHandler.HandleStatisticsRoleMappings)
+		logger.Info("registered admin statistics role mappings endpoint", "path", adminStatsRoleMappingsPath)
+
+		// Serve admin SPA for /discord/admin/* routes
+		adminPath := fmt.Sprintf("%s/admin/", basePath)
+		adminFS := web.AdminApp()
+		mux.HandleFunc(adminPath, func(w http.ResponseWriter, r *http.Request) {
+			// Check if the request is for a static asset (has file extension)
+			path := strings.TrimPrefix(r.URL.Path, adminPath)
+			if path == "" {
+				path = "index.html"
+			}
+
+			// Try to serve the file directly
+			file, err := adminFS.(interface {
+				Open(name string) (fs.File, error)
+			}).Open(path)
+			if err == nil {
+				file.Close()
+				http.StripPrefix(adminPath, http.FileServer(http.FS(adminFS))).ServeHTTP(w, r)
+				return
+			}
+
+			// For SPA client-side routing, serve index.html for all other paths
+			indexFile, err := adminFS.(interface {
+				Open(name string) (fs.File, error)
+			}).Open("index.html")
+			if err != nil {
+				http.Error(w, "Not Found", http.StatusNotFound)
+				return
+			}
+			defer indexFile.Close()
+
+			stat, err := indexFile.Stat()
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+
+			http.ServeContent(w, r, "index.html", stat.ModTime(), indexFile.(fs.File).(interface {
+				io.ReadSeeker
+			}).(io.ReadSeeker))
+		})
+		logger.Info("registered admin SPA", "path", adminPath)
+	}
 
 	// Add the gRPC-Gateway handler
 	mux.Handle("/", handler)

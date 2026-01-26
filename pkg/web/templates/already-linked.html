@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Already Linked</title>
+    <link rel="stylesheet" href="{{.BasePath}}/link/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <div class="status-icon info">&#8505;</div>
+            <h1>Already Linked</h1>
+
+            <p class="description">
+                Your Discord account is already linked to a game account.
+            </p>
+
+            <div class="info-box">
+                <div class="info-row">
+                    <span class="label">Discord ID:</span>
+                    <span class="value">{{.DiscordID}}</span>
+                </div>
+                {{if .DisplayName}}
+                <div class="info-row">
+                    <span class="label">Game Account:</span>
+                    <span class="value">{{.DisplayName}}</span>
+                </div>
+                {{end}}
+                {{if .UserID}}
+                <div class="info-row">
+                    <span class="label">User ID:</span>
+                    <span class="value">{{.UserID}}</span>
+                </div>
+                {{end}}
+            </div>
+
+            <p class="note">
+                If you want to link to a different account, please contact support to unlink first.
+            </p>
+
+            <p class="close-notice">You can close this window and return to Discord.</p>
+        </div>
+    </div>
+</body>
+</html>

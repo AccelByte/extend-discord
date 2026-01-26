@@ -1,0 +1,1133 @@
+// Copyright (c) 2023-2025 AccelByte Inc. All Rights Reserved.
+// This is licensed software from AccelByte Inc, for limitations
+// and restrictions contact your company contract manager.
+
+package discord
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+
+	"extend-discord/pkg/ags"
+	"extend-discord/pkg/config"
+	"extend-discord/pkg/rolesync"
+
+	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclientmodels"
+)
+
+// Handler handles Discord interaction webhooks.
+type Handler struct {
+	verifier               *Verifier
+	logger                 *slog.Logger
+	linkHandler            *LinkHandler
+	roleSync               *rolesync.Service
+	iamClient              *ags.IAMClient
+	sessionClient          *ags.SessionClient
+	discordClient          *RoleClient
+	leaderboardClient      *ags.LeaderboardClient
+	statisticsClient       *ags.StatisticsClient
+	rankConfigGetter       func() *config.RankCloudSaveConfig
+	matchConfigGetter      func() *config.MatchCloudSaveConfig
+	gameLaunchConfigGetter func() *config.GameLaunchCloudSaveConfig
+	launchRedirectBaseURL  string
+}
+
+// NewHandler creates a new Discord interaction handler.
+func NewHandler(publicKeyHex string, logger *slog.Logger) (*Handler, error) {
+	verifier, err := NewVerifier(publicKeyHex)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Handler{
+		verifier: verifier,
+		logger:   logger,
+	}, nil
+}
+
+// SetLinkHandler sets the link handler for the /link command.
+func (h *Handler) SetLinkHandler(linkHandler *LinkHandler) {
+	h.linkHandler = linkHandler
+}
+
+// SetRoleSyncService sets the role sync service and IAM client for /sync-role.
+func (h *Handler) SetRoleSyncService(roleSync *rolesync.Service, iamClient *ags.IAMClient) {
+	h.roleSync = roleSync
+	h.iamClient = iamClient
+}
+
+// SetVersusService sets the session client and Discord client for /versus.
+func (h *Handler) SetVersusService(sessionClient *ags.SessionClient, discordClient *RoleClient) {
+	h.sessionClient = sessionClient
+	h.discordClient = discordClient
+}
+
+// SetRankService sets the leaderboard and statistics clients for /rank.
+func (h *Handler) SetRankService(
+	leaderboardClient *ags.LeaderboardClient,
+	statisticsClient *ags.StatisticsClient,
+	rankConfigGetter func() *config.RankCloudSaveConfig,
+) {
+	h.leaderboardClient = leaderboardClient
+	h.statisticsClient = statisticsClient
+	h.rankConfigGetter = rankConfigGetter
+}
+
+// SetMatchService sets the match config getter for /match.
+func (h *Handler) SetMatchService(matchConfigGetter func() *config.MatchCloudSaveConfig) {
+	h.matchConfigGetter = matchConfigGetter
+}
+
+// SetGameLaunchConfigGetter sets the game launch config getter.
+func (h *Handler) SetGameLaunchConfigGetter(getter func() *config.GameLaunchCloudSaveConfig) {
+	h.gameLaunchConfigGetter = getter
+}
+
+// SetLaunchRedirectBaseURL sets the base URL used for launch redirects.
+func (h *Handler) SetLaunchRedirectBaseURL(baseURL string) {
+	h.launchRedirectBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
+// ServeHTTP implements http.Handler.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Only accept POST requests
+	if r.Method != http.MethodPost {
+		h.logger.Warn("invalid method for Discord interaction", "method", r.Method)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Read the request body
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		h.logger.Error("failed to read request body", "error", err)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	defer r.Body.Close()
+
+	// Get signature headers
+	signature := r.Header.Get(HeaderSignature)
+	timestamp := r.Header.Get(HeaderTimestamp)
+
+	// Verify the signature
+	if err := h.verifier.Verify(signature, timestamp, body); err != nil {
+		h.logger.Warn("signature verification failed",
+			"error", err,
+			"hasSignature", signature != "",
+			"hasTimestamp", timestamp != "",
+		)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	// Parse the interaction
+	var interaction Interaction
+	if err := json.Unmarshal(body, &interaction); err != nil {
+		h.logger.Error("failed to parse interaction", "error", err)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	// Handle the interaction
+	h.handleInteraction(r.Context(), w, &interaction)
+}
+
+// handleInteraction routes the interaction to the appropriate handler.
+func (h *Handler) handleInteraction(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	h.logger.Info("received Discord interaction",
+		"type", interaction.Type,
+		"id", interaction.ID,
+	)
+
+	switch interaction.Type {
+	case InteractionTypePing:
+		h.handlePing(w)
+	case InteractionTypeApplicationCommand:
+		h.handleApplicationCommand(ctx, w, interaction)
+	case InteractionTypeMessageComponent:
+		h.handleComponentInteraction(ctx, w, interaction)
+	default:
+		h.logger.Warn("unhandled interaction type", "type", interaction.Type)
+		http.Error(w, "Not Implemented", http.StatusNotImplemented)
+	}
+}
+
+// handlePing responds to Discord's PING with a PONG.
+func (h *Handler) handlePing(w http.ResponseWriter) {
+	h.logger.Info("responding to PING with PONG")
+
+	response := InteractionResponse{
+		Type: InteractionResponseTypePong,
+	}
+
+	h.sendResponse(w, response)
+}
+
+// handleApplicationCommand handles slash commands.
+func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if interaction.Data == nil {
+		h.logger.Error("application command missing data")
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	commandName := interaction.Data.Name
+	h.logger.Info("handling application command", "command", commandName)
+
+	switch commandName {
+	case "ping":
+		h.handlePingCommand(w)
+	case "link":
+		h.handleLinkCommand(w, interaction)
+	case "sync-role":
+		h.handleSyncRoleCommand(ctx, w, interaction)
+	case "versus":
+		h.handleVersusCommand(ctx, w, interaction)
+	case "rank":
+		h.handleRankCommand(ctx, w, interaction)
+	case "match":
+		h.handleMatchCommand(ctx, w, interaction)
+	default:
+		h.logger.Warn("unknown command", "command", commandName)
+		h.sendTextResponse(w, "Unknown command")
+	}
+}
+
+// handlePingCommand handles the /ping slash command.
+func (h *Handler) handlePingCommand(w http.ResponseWriter) {
+	h.sendTextResponse(w, "Pong! \U0001F3D3") // Unicode for ping pong paddle emoji
+}
+
+// handleLinkCommand handles the /link slash command.
+func (h *Handler) handleLinkCommand(w http.ResponseWriter, interaction *Interaction) {
+	if h.linkHandler == nil {
+		h.logger.Error("link handler not configured")
+		h.sendEphemeralResponse(w, "Account linking is not configured. Please contact an administrator.")
+		return
+	}
+
+	// Get the user ID from the interaction
+	var userID string
+	if interaction.Member != nil && interaction.Member.User != nil {
+		userID = interaction.Member.User.ID
+	} else if interaction.User != nil {
+		userID = interaction.User.ID
+	}
+
+	if userID == "" {
+		h.logger.Error("could not determine user ID from interaction")
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	// Generate the OAuth URL
+	oauthURL := h.linkHandler.GenerateOAuthURL(userID)
+
+	h.logger.Info("generated OAuth URL for link command", "user_id", userID)
+
+	// Send ephemeral message with link button
+	response := InteractionResponse{
+		Type: InteractionResponseTypeChannelMessageWithSource,
+		Data: &InteractionResponseData{
+			Content: "Click the button below to link your Discord account to your game account:",
+			Flags:   MessageFlagEphemeral,
+			Components: []Component{
+				{
+					Type: ComponentTypeActionRow,
+					Components: []Component{
+						{
+							Type:  ComponentTypeButton,
+							Style: ButtonStyleLink,
+							Label: "Link Account",
+							URL:   oauthURL,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	h.sendResponse(w, response)
+}
+
+func (h *Handler) handleSyncRoleCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.roleSync == nil || h.iamClient == nil {
+		h.logger.Error("role sync not configured")
+		h.sendEphemeralResponse(w, "Role sync is not configured. Please contact an administrator.")
+		return
+	}
+
+	discordUserID := extractDiscordUserID(interaction)
+	if discordUserID == "" {
+		h.logger.Error("could not determine user ID from interaction")
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
+	if err != nil {
+		h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", discordUserID)
+		h.sendEphemeralResponse(w, "Could not find a linked game account. Please link your account first.")
+		return
+	}
+	if user == nil || user.UserID == nil || *user.UserID == "" {
+		h.logger.Error("linked user missing user ID", "discord_id", discordUserID)
+		h.sendEphemeralResponse(w, "Could not find a linked game account. Please link your account first.")
+		return
+	}
+
+	result, err := h.roleSync.SyncUserRoles(ctx, *user.UserID, discordUserID)
+	if err != nil {
+		h.logger.Error("role sync failed", "error", err, "user_id", user.UserID, "discord_id", discordUserID)
+		h.sendEphemeralResponse(w, "Role sync failed. Please try again later.")
+		return
+	}
+
+	if len(result.Added) == 0 && len(result.Removed) == 0 {
+		h.sendEphemeralResponse(w, "Your roles are already in sync.")
+		return
+	}
+
+	message := "Roles synced successfully."
+	if len(result.Added) > 0 || len(result.Removed) > 0 {
+		message = "Roles synced. Added: " + intToString(len(result.Added)) + ", Removed: " + intToString(len(result.Removed)) + "."
+	}
+
+	h.sendEphemeralResponse(w, message)
+}
+
+// handleVersusCommand handles the /versus slash command.
+func (h *Handler) handleVersusCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.sessionClient == nil || h.discordClient == nil || h.iamClient == nil || h.matchConfigGetter == nil {
+		h.logger.Error("versus dependencies not configured")
+		h.sendEphemeralResponse(w, "1v1 challenges are not configured. Please contact an administrator.")
+		return
+	}
+
+	// Validate versus session configuration is set
+	matchConfig := h.matchConfigGetter()
+	if matchConfig == nil || matchConfig.VersusConfigurationName == "" {
+		h.sendEphemeralResponse(w, "Versus session configuration is not set up. Please contact an administrator.")
+		return
+	}
+
+	inviterID := extractDiscordUserID(interaction)
+	if inviterID == "" {
+		h.logger.Error("could not determine inviter user ID")
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	// Extract opponent from command options (type 6 = USER, value is a user ID string)
+	if len(interaction.Data.Options) == 0 {
+		h.sendEphemeralResponse(w, "Please mention a user to challenge.")
+		return
+	}
+
+	opponentID, ok := interaction.Data.Options[0].Value.(string)
+	if !ok || opponentID == "" {
+		h.sendEphemeralResponse(w, "Invalid opponent. Please mention a valid user.")
+		return
+	}
+
+	// Prevent self-challenge
+	if inviterID == opponentID {
+		h.sendEphemeralResponse(w, "You cannot challenge yourself!")
+		return
+	}
+
+	// Validate both users have linked AGS accounts
+	inviterUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", inviterID)
+	if err != nil || inviterUser == nil || inviterUser.UserID == nil || *inviterUser.UserID == "" {
+		h.logger.Error("inviter not linked", "error", err, "discord_id", inviterID)
+		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		return
+	}
+
+	opponentUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", opponentID)
+	if err != nil || opponentUser == nil || opponentUser.UserID == nil || *opponentUser.UserID == "" {
+		h.logger.Error("opponent not linked", "error", err, "discord_id", opponentID)
+		h.sendEphemeralResponse(w, "Your opponent's account is not linked. They need to use /link first.")
+		return
+	}
+
+	// Respond with a public message so others can see the challenge
+	h.sendTextResponse(w, fmt.Sprintf("<@%s> challenged <@%s> to a 1v1 match!", inviterID, opponentID))
+
+	// Send DM to opponent asynchronously, encoding the channel ID for public follow-up
+	channelID := interaction.ChannelID
+	go func() {
+		dmCtx := context.Background()
+		if err := h.sendVersusChallengeDM(dmCtx, inviterID, opponentID, channelID); err != nil {
+			h.logger.Error("failed to send versus challenge DM",
+				"error", err,
+				"inviter", inviterID,
+				"opponent", opponentID,
+			)
+		}
+	}()
+}
+
+// sendVersusChallengeDM sends a DM to the opponent with Accept/Decline buttons.
+// The guildChannelID is encoded in the custom_id so the response can be posted publicly.
+func (h *Handler) sendVersusChallengeDM(ctx context.Context, inviterID, opponentID, guildChannelID string) error {
+	dmChannelID, err := h.discordClient.CreateDMChannel(ctx, opponentID)
+	if err != nil {
+		return fmt.Errorf("create DM channel: %w", err)
+	}
+
+	content := fmt.Sprintf("<@%s> challenged you to a 1v1 match!", inviterID)
+	components := []Component{
+		{
+			Type: ComponentTypeActionRow,
+			Components: []Component{
+				{
+					Type:     ComponentTypeButton,
+					Style:    ButtonStyleSuccess,
+					Label:    "Accept",
+					CustomID: fmt.Sprintf("versus_accept:%s:%s:%s", inviterID, opponentID, guildChannelID),
+				},
+				{
+					Type:     ComponentTypeButton,
+					Style:    ButtonStyleDanger,
+					Label:    "Decline",
+					CustomID: fmt.Sprintf("versus_decline:%s:%s:%s", inviterID, opponentID, guildChannelID),
+				},
+			},
+		},
+	}
+
+	return h.discordClient.SendMessage(ctx, dmChannelID, content, components)
+}
+
+// handleComponentInteraction handles message component interactions (button clicks).
+func (h *Handler) handleComponentInteraction(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if interaction.Data == nil {
+		h.logger.Error("component interaction missing data")
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	customID := interaction.Data.CustomID
+	h.logger.Info("handling component interaction", "custom_id", customID)
+
+	switch {
+	case strings.HasPrefix(customID, "versus_accept:"):
+		h.handleVersusAccept(ctx, w, interaction, customID)
+	case strings.HasPrefix(customID, "versus_decline:"):
+		h.handleVersusDecline(ctx, w, interaction, customID)
+	default:
+		h.logger.Warn("unknown component custom_id", "custom_id", customID)
+		http.Error(w, "Not Implemented", http.StatusNotImplemented)
+	}
+}
+
+// parseVersusCustomID extracts inviterID, invitedID, and guildChannelID from a versus custom_id.
+// Format: "versus_accept:<inviterID>:<invitedID>:<guildChannelID>"
+func parseVersusCustomID(customID string) (inviterID, invitedID, guildChannelID string, ok bool) {
+	// Split on ":" — expect exactly 4 parts: prefix, inviterID, invitedID, guildChannelID
+	parts := strings.SplitN(customID, ":", 4)
+	if len(parts) != 4 {
+		return "", "", "", false
+	}
+	return parts[1], parts[2], parts[3], true
+}
+
+// handleVersusAccept handles the Accept button click for a versus challenge.
+func (h *Handler) handleVersusAccept(ctx context.Context, w http.ResponseWriter, interaction *Interaction, customID string) {
+	inviterID, invitedID, guildChannelID, ok := parseVersusCustomID(customID)
+	if !ok {
+		h.logger.Error("invalid versus custom_id", "custom_id", customID)
+		h.sendComponentUpdateResponse(w, "Invalid challenge data.", nil)
+		return
+	}
+
+	// Validate the clicker is the invited user
+	clickerID := extractDiscordUserID(interaction)
+	if clickerID != invitedID {
+		h.logger.Warn("wrong user clicked versus button",
+			"clicker", clickerID,
+			"expected", invitedID,
+		)
+		h.sendComponentUpdateResponse(w, "This challenge is not for you.", nil)
+		return
+	}
+
+	// Get versus config from CloudSave
+	matchConfig := h.matchConfigGetter()
+	if matchConfig == nil || matchConfig.VersusConfigurationName == "" {
+		h.logger.Error("versus session configuration not set")
+		h.sendComponentUpdateResponse(w, "Versus session configuration is not set up.", nil)
+		return
+	}
+
+	// Look up both users' AGS IDs
+	inviterUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", inviterID)
+	if err != nil || inviterUser == nil || inviterUser.UserID == nil {
+		h.logger.Error("failed to resolve inviter AGS user", "error", err)
+		h.sendComponentUpdateResponse(w, "Failed to resolve the challenger's game account.", nil)
+		return
+	}
+
+	invitedUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", invitedID)
+	if err != nil || invitedUser == nil || invitedUser.UserID == nil {
+		h.logger.Error("failed to resolve invited AGS user", "error", err)
+		h.sendComponentUpdateResponse(w, "Failed to resolve your game account.", nil)
+		return
+	}
+
+	// Create AGS game session
+	sessionResp, err := h.sessionClient.CreateVersusSession(ctx, matchConfig.VersusConfigurationName, []string{*inviterUser.UserID, *invitedUser.UserID})
+	if err != nil {
+		h.logger.Error("failed to create versus session", "error", err)
+		h.sendComponentUpdateResponse(w, "Failed to create the match session. Please try again later.", nil)
+		return
+	}
+
+	h.logger.Info("versus session created",
+		"session_id", sessionResp.ID,
+		"inviter", inviterID,
+		"invited", invitedID,
+	)
+
+	// Update the DM message: show confirmation with disabled buttons and optionally Launch Game button
+	dmText := fmt.Sprintf("<@%s> challenged you to a 1v1 match! — **Accepted**", inviterID)
+	updatedComponents := disabledVersusButtons(customID)
+	// Add Launch Game buttons if enabled
+	if launchComponents := h.launchGameComponents(); len(launchComponents) > 0 {
+		updatedComponents = append(updatedComponents, launchComponents...)
+	}
+	h.sendComponentUpdateResponse(w, dmText, updatedComponents)
+
+	// Post the result to the guild channel and notify inviter via DM with Launch Game button
+	go func() {
+		bgCtx := context.Background()
+
+		channelMsg := fmt.Sprintf("<@%s> accepted the 1v1 challenge from <@%s>! Match created — open your game to join.", invitedID, inviterID)
+		if err := h.discordClient.SendMessage(bgCtx, guildChannelID, channelMsg, nil); err != nil {
+			h.logger.Error("failed to post accept to guild channel", "error", err, "channel", guildChannelID)
+		}
+
+		// Send DM to inviter with Launch Game button
+		if err := h.sendDMWithLaunchButton(bgCtx, inviterID, fmt.Sprintf("<@%s> accepted your challenge! Open your game to join.", invitedID)); err != nil {
+			h.logger.Error("failed to notify inviter of acceptance", "error", err, "inviter", inviterID)
+		}
+	}()
+}
+
+// handleVersusDecline handles the Decline button click for a versus challenge.
+func (h *Handler) handleVersusDecline(ctx context.Context, w http.ResponseWriter, interaction *Interaction, customID string) {
+	inviterID, invitedID, guildChannelID, ok := parseVersusCustomID(customID)
+	if !ok {
+		h.logger.Error("invalid versus custom_id", "custom_id", customID)
+		h.sendComponentUpdateResponse(w, "Invalid challenge data.", nil)
+		return
+	}
+
+	// Validate the clicker is the invited user
+	clickerID := extractDiscordUserID(interaction)
+	if clickerID != invitedID {
+		h.logger.Warn("wrong user clicked versus decline button",
+			"clicker", clickerID,
+			"expected", invitedID,
+		)
+		h.sendComponentUpdateResponse(w, "This challenge is not for you.", nil)
+		return
+	}
+
+	// Update the DM message with disabled buttons
+	dmText := fmt.Sprintf("<@%s> challenged you to a 1v1 match! — **Declined**", inviterID)
+	h.sendComponentUpdateResponse(w, dmText, disabledVersusButtons(customID))
+
+	// Post the result to the guild channel and notify inviter via DM
+	go func() {
+		bgCtx := context.Background()
+
+		channelMsg := fmt.Sprintf("<@%s> declined the 1v1 challenge from <@%s>.", invitedID, inviterID)
+		if err := h.discordClient.SendMessage(bgCtx, guildChannelID, channelMsg, nil); err != nil {
+			h.logger.Error("failed to post decline to guild channel", "error", err, "channel", guildChannelID)
+		}
+
+		if err := h.sendDMToUser(bgCtx, inviterID, fmt.Sprintf("<@%s> declined your challenge.", invitedID)); err != nil {
+			h.logger.Error("failed to notify inviter of decline", "error", err, "inviter", inviterID)
+		}
+	}()
+}
+
+// sendComponentUpdateResponse sends a type 7 (UPDATE_MESSAGE) response to update the original message.
+// If components is nil, buttons are removed entirely.
+func (h *Handler) sendComponentUpdateResponse(w http.ResponseWriter, content string, components []Component) {
+	if components == nil {
+		components = []Component{}
+	}
+	response := InteractionResponse{
+		Type: InteractionResponseTypeUpdateMessage,
+		Data: &InteractionResponseData{
+			Content:    content,
+			Components: components,
+		},
+	}
+	h.sendResponse(w, response)
+}
+
+// disabledVersusButtons returns the Accept/Decline buttons in a disabled state.
+func disabledVersusButtons(customID string) []Component {
+	// Derive the sibling custom_id prefix
+	var acceptID, declineID string
+	if strings.HasPrefix(customID, "versus_accept:") {
+		acceptID = customID
+		declineID = "versus_decline:" + strings.TrimPrefix(customID, "versus_accept:")
+	} else {
+		declineID = customID
+		acceptID = "versus_accept:" + strings.TrimPrefix(customID, "versus_decline:")
+	}
+
+	return []Component{
+		{
+			Type: ComponentTypeActionRow,
+			Components: []Component{
+				{
+					Type:     ComponentTypeButton,
+					Style:    ButtonStyleSuccess,
+					Label:    "Accept",
+					CustomID: acceptID,
+					Disabled: true,
+				},
+				{
+					Type:     ComponentTypeButton,
+					Style:    ButtonStyleDanger,
+					Label:    "Decline",
+					CustomID: declineID,
+					Disabled: true,
+				},
+			},
+		},
+	}
+}
+
+// sendDMToUser sends a plain text DM to a Discord user.
+func (h *Handler) sendDMToUser(ctx context.Context, userID, content string) error {
+	channelID, err := h.discordClient.CreateDMChannel(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("create DM channel: %w", err)
+	}
+	return h.discordClient.SendMessage(ctx, channelID, content, nil)
+}
+
+func extractDiscordUserID(interaction *Interaction) string {
+	if interaction == nil {
+		return ""
+	}
+	if interaction.Member != nil && interaction.Member.User != nil {
+		return interaction.Member.User.ID
+	}
+	if interaction.User != nil {
+		return interaction.User.ID
+	}
+	return ""
+}
+
+func intToString(value int) string {
+	return fmt.Sprintf("%d", value)
+}
+
+// handleRankCommand handles the /rank slash command with subcommands.
+func (h *Handler) handleRankCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	// Check if rank service is configured
+	if h.leaderboardClient == nil || h.statisticsClient == nil || h.rankConfigGetter == nil || h.iamClient == nil {
+		h.logger.Error("rank service not configured")
+		h.sendEphemeralResponse(w, "Ranking feature is not configured.")
+		return
+	}
+
+	// Get rank config
+	rankConfig := h.rankConfigGetter()
+	if rankConfig == nil {
+		h.sendEphemeralResponse(w, "Ranking feature is not configured.")
+		return
+	}
+
+	// Parse subcommand: "me" or "user"
+	if len(interaction.Data.Options) == 0 {
+		h.sendEphemeralResponse(w, "Invalid command. Use /rank me or /rank user @someone.")
+		return
+	}
+
+	subcommand := interaction.Data.Options[0].Name
+	callerDiscordID := extractDiscordUserID(interaction)
+
+	var targetDiscordID string
+	switch subcommand {
+	case "me":
+		targetDiscordID = callerDiscordID
+	case "user":
+		// Check if checking others is allowed
+		if rankConfig.OnlyAllowMe {
+			h.sendEphemeralResponse(w, "Checking other users' rankings is disabled.")
+			return
+		}
+		// Extract target user from subcommand options
+		if len(interaction.Data.Options[0].Options) == 0 {
+			h.sendEphemeralResponse(w, "Please specify a user to check.")
+			return
+		}
+		targetUserID, ok := interaction.Data.Options[0].Options[0].Value.(string)
+		if !ok || targetUserID == "" {
+			h.sendEphemeralResponse(w, "Invalid user specified.")
+			return
+		}
+		targetDiscordID = targetUserID
+	default:
+		h.sendEphemeralResponse(w, "Invalid subcommand. Use /rank me or /rank user @someone.")
+		return
+	}
+
+	// Look up AGS user by Discord ID
+	namespace := os.Getenv("AB_NAMESPACE")
+	agsUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", targetDiscordID)
+	if err != nil || agsUser == nil || agsUser.UserID == nil || *agsUser.UserID == "" {
+		h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", targetDiscordID)
+		if subcommand == "me" {
+			h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		} else {
+			h.sendEphemeralResponse(w, "That user's account is not linked.")
+		}
+		return
+	}
+	agsUserID := *agsUser.UserID
+
+	// Fetch leaderboard rank and stats in parallel
+	var wg sync.WaitGroup
+	var rankResult *ags.UserRanking
+	var statsResult map[string]float64
+	var rankErr, statsErr error
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if rankConfig.LeaderboardID != "" {
+			rankResult, rankErr = h.leaderboardClient.GetUserRanking(ctx, namespace, rankConfig.LeaderboardID, agsUserID)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if len(rankConfig.StatisticKeys) > 0 {
+			statsResult, statsErr = h.statisticsClient.GetUserStatItems(ctx, namespace, agsUserID, rankConfig.StatisticKeys)
+		} else {
+			statsResult = make(map[string]float64)
+		}
+	}()
+	wg.Wait()
+
+	// Check for errors
+	if rankErr != nil {
+		h.logger.Error("failed to fetch leaderboard ranking", "error", rankErr, "user_id", agsUserID)
+		h.sendEphemeralResponse(w, "Failed to fetch ranking data. Please try again later.")
+		return
+	}
+	if statsErr != nil {
+		h.logger.Error("failed to fetch statistics", "error", statsErr, "user_id", agsUserID)
+		h.sendEphemeralResponse(w, "Failed to fetch ranking data. Please try again later.")
+		return
+	}
+
+	// Prepare rank string
+	rankStr := "Unranked"
+	if rankResult != nil {
+		rankStr = fmt.Sprintf("%d", rankResult.Rank)
+	}
+
+	// Prepare stats map as strings
+	statsStrMap := make(map[string]string)
+	for _, key := range rankConfig.StatisticKeys {
+		if val, ok := statsResult[key]; ok {
+			statsStrMap[key] = fmt.Sprintf("%.0f", val)
+		} else {
+			statsStrMap[key] = "N/A"
+		}
+	}
+
+	// Render message from template
+	discordMention := fmt.Sprintf("<@%s>", targetDiscordID)
+	message := renderRankMessage(rankConfig.BotMessage, discordMention, rankStr, statsStrMap)
+
+	h.logger.Info("rank command processed",
+		"caller", callerDiscordID,
+		"target", targetDiscordID,
+		"ags_user", agsUserID,
+		"rank", rankStr,
+	)
+
+	h.sendEphemeralResponse(w, message)
+}
+
+// renderRankMessage replaces template placeholders with actual values.
+// Supported placeholders:
+// - ${user} -> Discord mention
+// - ${rank} -> Leaderboard rank or "Unranked"
+// - ${<stat_key>} -> Stat value or "N/A"
+func renderRankMessage(template, discordMention, rank string, stats map[string]string) string {
+	if template == "" {
+		template = "${user} is ranked #${rank}"
+	}
+
+	result := template
+	result = strings.ReplaceAll(result, "${user}", discordMention)
+	result = strings.ReplaceAll(result, "${rank}", rank)
+
+	// Replace stat placeholders
+	for key, value := range stats {
+		placeholder := fmt.Sprintf("${%s}", key)
+		result = strings.ReplaceAll(result, placeholder, value)
+	}
+
+	return result
+}
+
+// handleMatchCommand handles the /match slash command (admin-only).
+// Creates a game session with multiple users, grouping them by party membership.
+func (h *Handler) handleMatchCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	// Validate dependencies
+	if h.sessionClient == nil || h.iamClient == nil || h.matchConfigGetter == nil {
+		h.logger.Error("match dependencies not configured")
+		h.sendEphemeralResponse(w, "Match command is not configured. Please contact an administrator.")
+		return
+	}
+
+	// Get match config from CloudSave
+	matchConfig := h.matchConfigGetter()
+	if matchConfig == nil || matchConfig.PartyConfigurationName == "" {
+		h.sendEphemeralResponse(w, "Match session configuration is not set up. Please contact an administrator.")
+		return
+	}
+
+	// Extract all user IDs from command options (user1-user10)
+	discordUserIDs := extractUserIDsFromOptions(interaction.Data.Options)
+	if len(discordUserIDs) < 2 {
+		h.sendEphemeralResponse(w, "Please specify at least 2 users.")
+		return
+	}
+
+	// Check for duplicates
+	if hasDuplicates(discordUserIDs) {
+		h.sendEphemeralResponse(w, "Duplicate users detected. Each user can only be specified once.")
+		return
+	}
+
+	// Resolve Discord IDs to AGS user IDs
+	agsUsers, err := h.resolveDiscordToAGSUsers(ctx, discordUserIDs)
+	if err != nil {
+		h.logger.Error("failed to resolve users", "error", err)
+		h.sendEphemeralResponse(w, err.Error())
+		return
+	}
+
+	agsUserIDs := make([]string, 0, len(agsUsers))
+	for _, u := range agsUsers {
+		agsUserIDs = append(agsUserIDs, u.agsUserID)
+	}
+
+	// Query party memberships for all users
+	partyInfoMap, err := h.sessionClient.GetUsersPartyInfo(ctx, agsUserIDs)
+	if err != nil {
+		h.logger.Error("failed to query party info", "error", err)
+		h.sendEphemeralResponse(w, "Failed to check party memberships. Please try again.")
+		return
+	}
+
+	// Build teams from party information
+	teams, err := buildTeamsFromParties(agsUserIDs, partyInfoMap)
+	if err != nil {
+		h.sendEphemeralResponse(w, err.Error())
+		return
+	}
+
+	// Create game session with teams
+	sessionResp, err := h.sessionClient.CreateMatchSession(ctx, matchConfig.PartyConfigurationName, teams)
+	if err != nil {
+		h.logger.Error("failed to create match session", "error", err)
+		h.sendEphemeralResponse(w, "Failed to create match session. Please try again.")
+		return
+	}
+
+	// Build user mentions for response
+	userMentions := make([]string, len(discordUserIDs))
+	for i, uid := range discordUserIDs {
+		userMentions[i] = fmt.Sprintf("<@%s>", uid)
+	}
+
+	message := fmt.Sprintf("Match created with %d teams! Players: %s\nOpen your game to join.",
+		len(teams),
+		strings.Join(userMentions, ", "))
+
+	h.sendTextResponse(w, message)
+
+	h.logger.Info("match session created",
+		"session_id", *sessionResp.ID,
+		"num_teams", len(teams),
+		"num_players", len(discordUserIDs),
+	)
+
+	// Send DM with Launch Game button to each player asynchronously
+	go func() {
+		bgCtx := context.Background()
+		for _, discordID := range discordUserIDs {
+			dmContent := "A match has been created! Open your game to join."
+			if err := h.sendDMWithLaunchButton(bgCtx, discordID, dmContent); err != nil {
+				h.logger.Error("failed to send match DM to player",
+					"error", err,
+					"discord_id", discordID)
+			}
+		}
+	}()
+}
+
+// resolvedUser holds a Discord user's Discord ID and corresponding AGS user ID.
+type resolvedUser struct {
+	discordUserID string
+	agsUserID     string
+}
+
+// resolveDiscordToAGSUsers resolves multiple Discord user IDs to their AGS user IDs in parallel.
+func (h *Handler) resolveDiscordToAGSUsers(ctx context.Context, discordUserIDs []string) ([]resolvedUser, error) {
+	var results []resolvedUser
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
+
+	for _, discordID := range discordUserIDs {
+		wg.Add(1)
+		go func(did string) {
+			defer wg.Done()
+			user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", did)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || user == nil || user.UserID == nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("user <@%s> is not linked. They need to use /link first", did)
+				}
+				return
+			}
+			results = append(results, resolvedUser{
+				discordUserID: did,
+				agsUserID:     *user.UserID,
+			})
+		}(discordID)
+	}
+
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	return results, nil
+}
+
+// extractUserIDsFromOptions extracts user IDs from command options named user1, user2, etc.
+func extractUserIDsFromOptions(options []InteractionDataOption) []string {
+	var userIDs []string
+	for _, opt := range options {
+		if strings.HasPrefix(opt.Name, "user") && opt.Value != nil {
+			if uid, ok := opt.Value.(string); ok && uid != "" {
+				userIDs = append(userIDs, uid)
+			}
+		}
+	}
+	return userIDs
+}
+
+// hasDuplicates checks if there are duplicate strings in the slice.
+func hasDuplicates(items []string) bool {
+	seen := make(map[string]bool)
+	for _, item := range items {
+		if seen[item] {
+			return true
+		}
+		seen[item] = true
+	}
+	return false
+}
+
+// buildTeamsFromParties organizes users into teams based on party membership.
+// Each specified user's entire party becomes a team. Solo users become solo teams.
+// Returns error if two specified users are in the same party (duplicate team).
+func buildTeamsFromParties(userIDs []string, partyInfo map[string]*ags.UserPartyInfo) ([]*sessionclientmodels.ModelsTeam, error) {
+	// First pass: check if any two specified users are in the same party
+	partyToUser := make(map[string]string) // partyID -> first userID that had this party
+	for _, uid := range userIDs {
+		info := partyInfo[uid]
+		if info != nil && info.PartyID != "" {
+			if _, exists := partyToUser[info.PartyID]; exists {
+				return nil, fmt.Errorf("users are in the same party and cannot be on separate teams. Please specify only one user per party")
+			}
+			partyToUser[info.PartyID] = uid
+		}
+	}
+
+	// Second pass: build teams
+	processedUsers := make(map[string]bool)
+	var teams []*sessionclientmodels.ModelsTeam
+
+	for _, uid := range userIDs {
+		if processedUsers[uid] {
+			continue
+		}
+
+		info := partyInfo[uid]
+
+		if info == nil || info.PartyID == "" {
+			// Solo user - create individual team
+			team := &sessionclientmodels.ModelsTeam{
+				UserIDs: []string{uid},
+			}
+			teams = append(teams, team)
+			processedUsers[uid] = true
+		} else {
+			// User is in a party - include entire party as a team
+			var teamMembers []string
+			for _, memberID := range info.MemberIDs {
+				teamMembers = append(teamMembers, memberID)
+				processedUsers[memberID] = true
+			}
+
+			team := &sessionclientmodels.ModelsTeam{
+				UserIDs: teamMembers,
+			}
+			teams = append(teams, team)
+		}
+	}
+
+	return teams, nil
+}
+
+// launchGameComponents returns Launch Game button rows if game launch is enabled.
+// Returns nil if game launch is not configured or disabled.
+func (h *Handler) launchGameComponents() []Component {
+	if h.gameLaunchConfigGetter == nil {
+		return nil
+	}
+	cfg := h.gameLaunchConfigGetter()
+	if cfg == nil || !cfg.Enabled || len(cfg.LaunchCommands) == 0 {
+		return nil
+	}
+	if h.launchRedirectBaseURL == "" {
+		h.logger.Warn("launch redirect base URL not set; skipping launch buttons")
+		return nil
+	}
+
+	keys := make([]string, 0, len(cfg.LaunchCommands))
+	for key := range cfg.LaunchCommands {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	buttons := make([]Component, 0, len(keys))
+	for _, key := range keys {
+		if strings.TrimSpace(cfg.LaunchCommands[key]) == "" {
+			continue
+		}
+		launchURL := fmt.Sprintf("%s/launch_game?key=%s", h.launchRedirectBaseURL, url.QueryEscape(key))
+		buttons = append(buttons, Component{
+			Type:  ComponentTypeButton,
+			Style: ButtonStyleLink,
+			Label: fmt.Sprintf("Launch from %s", titleCase(key)),
+			URL:   launchURL,
+		})
+	}
+
+	return chunkButtons(buttons)
+}
+
+func chunkButtons(buttons []Component) []Component {
+	if len(buttons) == 0 {
+		return nil
+	}
+	var rows []Component
+	for i := 0; i < len(buttons); i += 5 {
+		end := i + 5
+		if end > len(buttons) {
+			end = len(buttons)
+		}
+		rows = append(rows, Component{
+			Type:       ComponentTypeActionRow,
+			Components: buttons[i:end],
+		})
+	}
+	return rows
+}
+
+func titleCase(input string) string {
+	parts := strings.Fields(input)
+	if len(parts) == 0 {
+		return input
+	}
+	for i, part := range parts {
+		lower := strings.ToLower(part)
+		runes := []rune(lower)
+		if len(runes) == 0 {
+			continue
+		}
+		runes[0] = unicode.ToUpper(runes[0])
+		parts[i] = string(runes)
+	}
+	return strings.Join(parts, " ")
+}
+
+// sendDMWithLaunchButton sends a DM to a user with the message and a Launch Game button.
+func (h *Handler) sendDMWithLaunchButton(ctx context.Context, userID, content string) error {
+	dmChannelID, err := h.discordClient.CreateDMChannel(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("create DM channel: %w", err)
+	}
+
+	components := h.launchGameComponents()
+	return h.discordClient.SendMessage(ctx, dmChannelID, content, components)
+}
+
+// sendEphemeralResponse sends an ephemeral text message (only visible to the user).
+func (h *Handler) sendEphemeralResponse(w http.ResponseWriter, content string) {
+	response := InteractionResponse{
+		Type: InteractionResponseTypeChannelMessageWithSource,
+		Data: &InteractionResponseData{
+			Content: content,
+			Flags:   MessageFlagEphemeral,
+		},
+	}
+
+	h.sendResponse(w, response)
+}
+
+// sendTextResponse sends a simple text message response.
+func (h *Handler) sendTextResponse(w http.ResponseWriter, content string) {
+	response := InteractionResponse{
+		Type: InteractionResponseTypeChannelMessageWithSource,
+		Data: &InteractionResponseData{
+			Content: content,
+		},
+	}
+
+	h.sendResponse(w, response)
+}
+
+// sendResponse marshals and sends the JSON response.
+func (h *Handler) sendResponse(w http.ResponseWriter, response InteractionResponse) {
+	w.Header().Set("Content-Type", "application/json")
+
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		h.logger.Error("failed to encode response", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+}

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Link Your Discord Account</title>
+    <link rel="stylesheet" href="{{.BasePath}}/link/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <h1>Link Your Discord Account</h1>
+
+            <div class="discord-info">
+                <div class="avatar-placeholder"></div>
+                <p class="username">Discord User</p>
+            </div>
+
+            <p class="description">
+                Your Discord account is not linked to any game account.
+                Please choose an option:
+            </p>
+
+            <div class="options" id="options-section">
+                <div class="option-card" id="new-account-option">
+                    <div class="option-icon">&#127918;</div>
+                    <h3>I'm new to the game</h3>
+                    <p>Create a new account linked to Discord</p>
+                    <button class="btn btn-primary" id="register-btn">Create New Account</button>
+                </div>
+
+                <div class="option-card" id="existing-account-option">
+                    <div class="option-icon">&#128273;</div>
+                    <h3>I've played before</h3>
+                    <p>Link to existing account using email &amp; password</p>
+                    <button class="btn btn-secondary" id="login-btn">Login &amp; Link</button>
+                </div>
+            </div>
+
+            <div id="register-form" class="hidden">
+                <h2>Create New Account</h2>
+
+                <form id="register-link-form">
+                    <div class="form-group">
+                        <label for="reg-email">Email</label>
+                        <input type="email" id="reg-email" name="email" required>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="reg-username">Username</label>
+                        <input type="text" id="reg-username" name="username" required>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="reg-password">Password</label>
+                        <input type="password" id="reg-password" name="password" required minlength="8">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="reg-display-name">Display Name (optional)</label>
+                        <input type="text" id="reg-display-name" name="displayName">
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="reg-country">Country</label>
+                            <select id="reg-country" name="country" required>
+                                <option value="">Select country</option>
+                                <option value="US">United States</option>
+                                <option value="GB">United Kingdom</option>
+                                <option value="CA">Canada</option>
+                                <option value="AU">Australia</option>
+                                <option value="DE">Germany</option>
+                                <option value="FR">France</option>
+                                <option value="JP">Japan</option>
+                                <option value="KR">South Korea</option>
+                                <option value="ID">Indonesia</option>
+                                <option value="SG">Singapore</option>
+                                <option value="MY">Malaysia</option>
+                                <option value="PH">Philippines</option>
+                                <option value="TH">Thailand</option>
+                                <option value="VN">Vietnam</option>
+                                <option value="BR">Brazil</option>
+                                <option value="MX">Mexico</option>
+                                <option value="IN">India</option>
+                                <option value="CN">China</option>
+                            </select>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="reg-dob">Date of Birth</label>
+                            <input type="date" id="reg-dob" name="dateOfBirth" required>
+                        </div>
+                    </div>
+
+                    <div id="register-error" class="error-message hidden"></div>
+
+                    <button type="submit" class="btn btn-primary btn-full">Create Account &amp; Link Discord</button>
+                </form>
+
+                <div class="back-link">
+                    <a href="#" id="back-from-register">&larr; Back to options</a>
+                </div>
+            </div>
+
+            <div id="login-form" class="hidden">
+                <h2>Login &amp; Link Discord</h2>
+
+                <form id="login-link-form">
+                    <div class="form-group">
+                        <label for="username">Email or Username</label>
+                        <input type="text" id="username" name="username" required>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="password">Password</label>
+                        <input type="password" id="password" name="password" required>
+                    </div>
+
+                    <div id="login-error" class="error-message hidden"></div>
+
+                    <button type="submit" class="btn btn-primary btn-full">Login &amp; Link Discord</button>
+                </form>
+
+                <div class="back-link">
+                    <a href="#" id="back-from-login">&larr; Back to options</a>
+                </div>
+            </div>
+
+            <div id="loading" class="hidden">
+                <div class="spinner"></div>
+                <p>Processing...</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const linkingToken = "{{.LinkingToken}}";
+        const discordID = "{{.DiscordID}}";
+        const basePath = "{{.BasePath}}";
+    </script>
+    <script src="{{.BasePath}}/link/static/link.js"></script>
+</body>
+</html>

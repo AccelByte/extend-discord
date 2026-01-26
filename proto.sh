@@ -38,3 +38,7 @@ protoc \
   --openapiv2_opt=logtostderr=true \
   "${PROTO_DIR}"/service.proto
 
+# Remove google and protoc-gen-openapiv2 directories since the generated code is not needed.
+rm -rf pkg/pb/google
+rm -rf pkg/pb/protoc-gen-openapiv2
+

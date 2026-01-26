@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Success!</title>
+    <link rel="stylesheet" href="{{.BasePath}}/link/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <div class="status-icon success">&#10003;</div>
+            <h1>Success!</h1>
+
+            <p class="description">
+                Your Discord account has been successfully linked!
+            </p>
+
+            <div class="info-box">
+                {{if .DiscordID}}
+                <div class="info-row">
+                    <span class="label">Discord ID:</span>
+                    <span class="value">{{.DiscordID}}</span>
+                </div>
+                {{end}}
+                {{if .DisplayName}}
+                <div class="info-row">
+                    <span class="label">Game Account:</span>
+                    <span class="value">{{.DisplayName}}</span>
+                </div>
+                {{end}}
+            </div>
+
+            <p class="close-notice">You can now close this window and return to Discord.</p>
+        </div>
+    </div>
+</body>
+</html>

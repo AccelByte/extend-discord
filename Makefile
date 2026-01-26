@@ -11,7 +11,18 @@ PROTOC_IMAGE := proto-builder
 IS_INSIDE_DEVCONTAINER := $(REMOTE_CONTAINERS)
 BUILD_CACHE_VOLUME := $(shell echo '$(PROJECT_NAME)' | sed 's/[^a-zA-Z0-9_-]//g')-build-cache
 
-build: prepare_build_cache
+.PHONY: web-install web-build web-dev build proto proto_image prepare_build_cache
+
+web-install:
+	cd web && npm install
+
+web-build:
+	cd web && npm run build
+
+web-dev:
+	cd web && npm run dev
+
+build: web-build prepare_build_cache
 ifneq ($(IS_INSIDE_DEVCONTAINER),true)
 	docker run -t --rm \
 			-u $$(id -u):$$(id -g) \

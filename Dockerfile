@@ -75,7 +75,24 @@ RUN chmod +x proto.sh && \
     ./proto.sh
 
 # ----------------------------------------
-# Stage 2: gRPC Server Builder
+# Stage 2: Frontend Builder
+# ----------------------------------------
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
+
+WORKDIR /build/web
+
+# Copy package files and install dependencies
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+# Copy frontend source code
+COPY web/ ./
+
+# Build both link and admin apps
+RUN npm run build && npm run build:admin
+
+# ----------------------------------------
+# Stage 3: gRPC Server Builder
 # ----------------------------------------
 FROM --platform=$BUILDPLATFORM golang:1.24 AS builder
 
@@ -99,11 +116,15 @@ COPY . .
 # Copy generated protobuf files from stage 1
 COPY --from=proto-builder /build/pkg/pb pkg/pb
 
+# Copy frontend build outputs from stage 2
+COPY --from=frontend-builder /build/pkg/web/dist pkg/web/dist
+COPY --from=frontend-builder /build/pkg/web/dist-admin pkg/web/dist-admin
+
 # Build the Go application binary for the target OS and architecture
 RUN go build -v -modcacherw -o /output/$TARGETOS/$TARGETARCH/service .
 
 # ----------------------------------------
-# Stage 3: Runtime Container
+# Stage 4: Runtime Container
 # ----------------------------------------
 FROM alpine:3.22
 
