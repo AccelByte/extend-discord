@@ -238,6 +238,8 @@ extend-discord
 .env*
 !.env.template
 
+.worktrees/
+
 # Frontend
 web/node_modules/
 pkg/web/dist/

@@ -6,6 +6,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -635,6 +636,77 @@ func (h *Handler) handleUpdateMatchConfig(w http.ResponseWriter, r *http.Request
 		PartyConfigurationName:  partyConfigName,
 		VersusConfigurationName: versusConfigName,
 	})
+}
+
+// HandlePartyConfig handles /discord/admin/api/party endpoints.
+func (h *Handler) HandlePartyConfig(w http.ResponseWriter, r *http.Request) {
+	user := h.requireAuth(w, r)
+	if user == nil {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.handleGetPartyConfig(w)
+
+	case http.MethodPut:
+		h.handleUpdatePartyConfig(w, r)
+
+	default:
+		h.sendError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+	}
+}
+
+func (h *Handler) handleGetPartyConfig(w http.ResponseWriter) {
+	cfg := h.configManager.GetPartyConfig()
+	response := PartyConfigResponse{}
+	if cfg != nil {
+		response.Enabled = cfg.Enabled
+		response.SessionTemplateName = cfg.SessionTemplateName
+		response.VoiceChannelCategory = cfg.VoiceChannelCategory
+	}
+
+	h.sendJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) handleUpdatePartyConfig(w http.ResponseWriter, r *http.Request) {
+	var req UpdatePartyConfigRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid_json", "Invalid JSON body")
+		return
+	}
+	if err := validatePartyConfigRequest(req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid_party_config", err.Error())
+		return
+	}
+
+	cfg := &config.PartyCloudSaveConfig{
+		Enabled:              req.Enabled,
+		SessionTemplateName:  strings.TrimSpace(req.SessionTemplateName),
+		VoiceChannelCategory: strings.TrimSpace(req.VoiceChannelCategory),
+	}
+
+	if err := h.configManager.UpdatePartyConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update party config", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save party config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, PartyConfigResponse{
+		Enabled:              cfg.Enabled,
+		SessionTemplateName:  cfg.SessionTemplateName,
+		VoiceChannelCategory: cfg.VoiceChannelCategory,
+	})
+}
+
+func validatePartyConfigRequest(req UpdatePartyConfigRequest) error {
+	if strings.TrimSpace(req.SessionTemplateName) == "" {
+		return errors.New("sessionTemplateName is required")
+	}
+	if strings.TrimSpace(req.VoiceChannelCategory) == "" {
+		return errors.New("voiceChannelCategory is required")
+	}
+	return nil
 }
 
 // HandleGameLaunchConfig handles /discord/admin/api/game-launch endpoints.

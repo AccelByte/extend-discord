@@ -16,6 +16,7 @@ import (
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/service"
 	"extend-discord/pkg/taskscheduler"
+	"extend-discord/pkg/usertoken"
 	"extend-discord/pkg/web"
 	"fmt"
 	"io"
@@ -169,8 +170,14 @@ func main() {
 
 	// Initialize the AccelByte CloudSave service
 	adminGameRecordService := cloudsave.AdminGameRecordService{
-		Client:          factory.NewCloudsaveClient(configRepo),
-		TokenRepository: tokenRepo,
+		Client:           factory.NewCloudsaveClient(configRepo),
+		ConfigRepository: configRepo,
+		TokenRepository:  tokenRepo,
+	}
+	adminPlayerRecordService := cloudsave.AdminPlayerRecordService{
+		Client:           factory.NewCloudsaveClient(configRepo),
+		ConfigRepository: configRepo,
+		TokenRepository:  tokenRepo,
 	}
 
 	// Initialize config manager with CloudSave
@@ -251,6 +258,7 @@ func main() {
 	var linkHandler *discord.LinkHandler
 	var linkAPIHandler *discord.LinkAPIHandler
 	var pageHandler *discord.PageHandler
+	var userTokenProvider *usertoken.Provider
 
 	discordPublicKey := common.GetEnv("DISCORD_PUBLIC_KEY", "")
 	discordClientID := common.GetEnv("DISCORD_CLIENT_ID", "")
@@ -275,6 +283,20 @@ func main() {
 		discordHandler.SetVersusService(sessionClient, roleClient)
 		logger.Info("Discord versus challenge handler initialized")
 
+		tokenCryptor, cryptoErr := usertoken.NewTokenCryptor(discordStateSecret, 1)
+		if cryptoErr != nil {
+			logger.Error("failed to initialize user token cryptor", "error", cryptoErr)
+			os.Exit(1)
+		}
+		tokenVault, vaultErr := usertoken.NewCloudSaveVault(&adminPlayerRecordService, namespace, tokenCryptor)
+		if vaultErr != nil {
+			logger.Error("failed to initialize user token vault", "error", vaultErr)
+			os.Exit(1)
+		}
+		userTokenProvider = usertoken.NewProvider(tokenVault, iamClient)
+		discordHandler.SetUserTokenProvider(userTokenProvider)
+		logger.Info("User token provider initialized")
+
 		// Initialize leaderboard and statistics clients for /rank command
 		leaderboardClient := ags.NewLeaderboardClient(tokenRepo, configRepo)
 		statisticsClient := ags.NewStatisticsClient(tokenRepo, configRepo)
@@ -284,6 +306,10 @@ func main() {
 		// Initialize match command handler
 		discordHandler.SetMatchService(configManager.GetMatchConfig)
 		logger.Info("Discord match command handler initialized")
+
+		// Initialize party command handler
+		discordHandler.SetPartyService(configManager.GetPartyConfig)
+		logger.Info("Discord create-party command handler initialized")
 
 		// Set game launch config getter
 		discordHandler.SetGameLaunchConfigGetter(configManager.GetGameLaunchConfig)
@@ -301,6 +327,8 @@ func main() {
 			}
 
 			linkHandler = discord.NewLinkHandler(linkConfig, iamClient, logger)
+			linkHandler.SetOAuthActionResumer(discordHandler)
+			linkHandler.SetRefreshTokenStore(userTokenProvider)
 			discordHandler.SetLinkHandler(linkHandler)
 			logger.Info("Discord account linking handler initialized")
 
@@ -549,6 +577,11 @@ func newGRPCGatewayHTTPServer(
 		adminMatchPath := fmt.Sprintf("%s/admin/api/match", basePath)
 		mux.HandleFunc(adminMatchPath, adminHandler.HandleMatchConfig)
 		logger.Info("registered admin match config endpoint", "path", adminMatchPath)
+
+		// Party config endpoint
+		adminPartyPath := fmt.Sprintf("%s/admin/api/party", basePath)
+		mux.HandleFunc(adminPartyPath, adminHandler.HandlePartyConfig)
+		logger.Info("registered admin party config endpoint", "path", adminPartyPath)
 
 		// Game launch config endpoint
 		adminGameLaunchPath := fmt.Sprintf("%s/admin/api/game-launch", basePath)

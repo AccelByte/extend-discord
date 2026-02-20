@@ -35,6 +35,7 @@ const navItems: NavItem[] = [
       { label: 'Leaderboard Post', href: '/config/leaderboard-post' },
       { label: 'Rank Command', href: '/config/rank' },
       { label: 'Session Config', href: '/config/match' },
+      { label: 'Party Config', href: '/config/party' },
     ],
   },
 ];

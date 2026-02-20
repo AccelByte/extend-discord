@@ -209,6 +209,107 @@ func (c *RoleClient) SendMessage(ctx context.Context, channelID string, content 
 	return nil
 }
 
+// GetGuildChannels returns all channels in a guild.
+func (c *RoleClient) GetGuildChannels(ctx context.Context, guildID string) ([]Channel, error) {
+	url := fmt.Sprintf("%s/guilds/%s/channels", c.baseURL, guildID)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("get guild channels failed (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	var channels []Channel
+	if err := json.NewDecoder(resp.Body).Decode(&channels); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return channels, nil
+}
+
+// CreateGuildChannel creates a channel in a guild.
+// channelType: 2 = voice, 4 = category
+func (c *RoleClient) CreateGuildChannel(ctx context.Context, guildID string, name string, channelType int, parentID string) (*Channel, error) {
+	url := fmt.Sprintf("%s/guilds/%s/channels", c.baseURL, guildID)
+
+	body := map[string]interface{}{
+		"name": name,
+		"type": channelType,
+	}
+	if parentID != "" {
+		body["parent_id"] = parentID
+	}
+
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		respBody, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("create channel failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	var channel Channel
+	if err := json.NewDecoder(resp.Body).Decode(&channel); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return &channel, nil
+}
+
+// MoveUserToVoiceChannel moves a guild member to a voice channel.
+func (c *RoleClient) MoveUserToVoiceChannel(ctx context.Context, guildID, userID, channelID string) error {
+	url := fmt.Sprintf("%s/guilds/%s/members/%s", c.baseURL, guildID, userID)
+
+	body := map[string]string{"channel_id": channelID}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("move user to voice channel failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
 // embedMessage is the request body for sending a message with embeds.
 type embedMessage struct {
 	Content string  `json:"content,omitempty"`
@@ -244,6 +345,48 @@ func (c *RoleClient) SendEmbed(ctx context.Context, channelID string, embed *Emb
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("discord send embed failed: status=%d body=%s", resp.StatusCode, string(respBody))
+	}
+
+	return nil
+}
+
+// SendMessageWithEmbed sends a message with an embed and optional components to a channel.
+func (c *RoleClient) SendMessageWithEmbed(ctx context.Context, channelID string, content string, embed *Embed, components []Component) error {
+	url := fmt.Sprintf("%s/channels/%s/messages", c.baseURL, channelID)
+
+	msg := struct {
+		Content    string      `json:"content,omitempty"`
+		Embeds     []Embed     `json:"embeds,omitempty"`
+		Components []Component `json:"components,omitempty"`
+	}{
+		Content:    content,
+		Components: components,
+	}
+	if embed != nil {
+		msg.Embeds = []Embed{*embed}
+	}
+
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("marshal message: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("send message failed (status %d): %s", resp.StatusCode, string(body))
 	}
 
 	return nil

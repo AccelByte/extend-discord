@@ -116,6 +116,23 @@ func main() {
 				{Name: "user10", Description: "Tenth user (optional)", Type: 6, Required: false},
 			},
 		},
+		{
+			Name:        "create-party",
+			Description: "Create a party and invite other players",
+			Type:        1,
+			Options: []CommandOption{
+				{Name: "member1", Description: "First party member", Type: 6, Required: true},
+				{Name: "member2", Description: "Second party member (optional)", Type: 6},
+				{Name: "member3", Description: "Third party member (optional)", Type: 6},
+				{Name: "member4", Description: "Fourth party member (optional)", Type: 6},
+				{Name: "member5", Description: "Fifth party member (optional)", Type: 6},
+				{Name: "member6", Description: "Sixth party member (optional)", Type: 6},
+				{Name: "member7", Description: "Seventh party member (optional)", Type: 6},
+				{Name: "member8", Description: "Eighth party member (optional)", Type: 6},
+				{Name: "member9", Description: "Ninth party member (optional)", Type: 6},
+				{Name: "member10", Description: "Tenth party member (optional)", Type: 6},
+			},
+		},
 	}
 
 	payload, err := json.Marshal(commands)

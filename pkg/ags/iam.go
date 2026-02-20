@@ -147,6 +147,30 @@ func (c *IAMClient) PlatformTokenGrant(
 	}, nil
 }
 
+// RefreshUserToken exchanges a refresh token for a new user access token.
+func (c *IAMClient) RefreshUserToken(
+	ctx context.Context,
+	refreshToken string,
+) (*iamclientmodels.OauthmodelTokenWithDeviceCookieResponseV3, error) {
+	if refreshToken == "" {
+		return nil, errors.New("refresh token is required")
+	}
+	if c.oAuth20v4Service == nil {
+		return nil, errors.New("OAuth20v4Service is not initialized")
+	}
+
+	params := o_auth2_0_v4.NewTokenGrantV4Params()
+	params.Context = ctx
+	params.GrantType = o_auth2_0_v4.TokenGrantV4RefreshTokenConstant
+	params.RefreshToken = &refreshToken
+	// For refresh flow use client basic-auth identity and inherit original scopes.
+	// Sending explicit scope/client_id can trigger access_denied on some IAM setups.
+	params.ClientID = nil
+	params.Scope = nil
+
+	return c.oAuth20v4Service.TokenGrantV4Short(params)
+}
+
 // AuthenticationWithPlatformLink authenticates an existing user and links the platform.
 // The linkingToken is obtained from PlatformTokenGrant when the platform is not yet linked.
 func (c *IAMClient) AuthenticationWithPlatformLink(

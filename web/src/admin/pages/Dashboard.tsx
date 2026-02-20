@@ -8,6 +8,7 @@ import {
   Swords,
   Gamepad2,
   Users,
+  UserPlus,
 } from 'lucide-react';
 import PageHeader from '../components/shared/PageHeader';
 import { useConfig } from '../hooks/useConfig';
@@ -17,6 +18,7 @@ import { useRankConfig } from '../hooks/useRankConfig';
 import { useMatchConfig } from '../hooks/useMatchConfig';
 import { useGameLaunchConfig } from '../hooks/useGameLaunchConfig';
 import { useDiscordRoleAliases } from '../hooks/useDiscordRoles';
+import { usePartyConfig } from '../hooks/usePartyConfig';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -78,6 +80,7 @@ export default function Dashboard() {
   const { data: matchConfig, isLoading: matchLoading } = useMatchConfig();
   const { data: gameLaunchConfig, isLoading: gameLaunchLoading } = useGameLaunchConfig();
   const { data: roleAliasesData, isLoading: roleAliasesLoading } = useDiscordRoleAliases();
+  const { data: partyConfig, isLoading: partyLoading } = usePartyConfig();
 
   const mappingsCount = mappingsData?.mappings?.length ?? 0;
   const enabledMappingsCount = mappingsData?.mappings?.filter((m) => m.enabled).length ?? 0;
@@ -90,6 +93,10 @@ export default function Dashboard() {
   );
   const launchKeys = Object.keys(gameLaunchConfig?.launchCommands ?? {});
   const isGameLaunchConfigured = Boolean(gameLaunchConfig?.enabled && launchKeys.length > 0);
+  const hasPartyRequiredFields = Boolean(
+    partyConfig?.sessionTemplateName?.trim() && partyConfig?.voiceChannelCategory?.trim()
+  );
+  const isPartyConfigured = Boolean(partyConfig?.enabled && hasPartyRequiredFields);
   const roleAliasesCount = roleAliasesData?.roles
     ? Object.keys(roleAliasesData.roles).length
     : 0;
@@ -219,6 +226,19 @@ export default function Dashboard() {
         />
 
         <FeatureStatusCard
+          title="Party Config"
+          icon={<UserPlus className="h-4 w-4" />}
+          isConfigured={isPartyConfigured}
+          summary={
+            hasPartyRequiredFields
+              ? `${partyConfig?.enabled ? 'Enabled' : 'Disabled'} • ${partyConfig?.sessionTemplateName}`
+              : undefined
+          }
+          linkTo="/config/party"
+          isLoading={partyLoading}
+        />
+
+        <FeatureStatusCard
           title="Role Aliases"
           icon={<Users className="h-4 w-4" />}
           isConfigured={roleAliasesCount > 0}
@@ -264,6 +284,12 @@ export default function Dashboard() {
             <Link to="/config/match">
               <Swords className="h-4 w-4 mr-2" />
               Session Config
+            </Link>
+          </Button>
+          <Button variant="outline" asChild>
+            <Link to="/config/party">
+              <UserPlus className="h-4 w-4 mr-2" />
+              Party Config
             </Link>
           </Button>
         </CardContent>

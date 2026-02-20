@@ -282,6 +282,39 @@ export async function updateMatchConfig(config: MatchConfig): Promise<MatchConfi
   return response.json();
 }
 
+// Party config types
+export interface PartyConfig {
+  enabled: boolean;
+  sessionTemplateName: string;
+  voiceChannelCategory: string;
+}
+
+export async function getPartyConfig(): Promise<PartyConfig> {
+  const response = await fetch(`${getApiBaseUrl()}/party`, {
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error('Failed to fetch party config');
+  }
+  return response.json();
+}
+
+export async function updatePartyConfig(config: PartyConfig): Promise<PartyConfig> {
+  const response = await fetch(`${getApiBaseUrl()}/party`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(config),
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.message || 'Failed to update party config');
+  }
+  return response.json();
+}
+
 // Game Launch config types
 export interface GameLaunchConfig {
   launchCommands: Record<string, string>;

@@ -139,6 +139,20 @@ type UpdateMatchConfigRequest struct {
 	VersusConfigurationName string `json:"versusConfigurationName"`
 }
 
+// PartyConfigResponse is the response for GET /party.
+type PartyConfigResponse struct {
+	Enabled              bool   `json:"enabled"`
+	SessionTemplateName  string `json:"sessionTemplateName"`
+	VoiceChannelCategory string `json:"voiceChannelCategory"`
+}
+
+// UpdatePartyConfigRequest is the request for PUT /party.
+type UpdatePartyConfigRequest struct {
+	Enabled              bool   `json:"enabled"`
+	SessionTemplateName  string `json:"sessionTemplateName"`
+	VoiceChannelCategory string `json:"voiceChannelCategory"`
+}
+
 // GameLaunchConfigResponse is the response for GET /game-launch.
 type GameLaunchConfigResponse struct {
 	LaunchCommands map[string]string `json:"launchCommands"`

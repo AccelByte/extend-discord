@@ -84,14 +84,21 @@ type SuccessPageData struct {
 	BasePath    string
 	DiscordID   string
 	DisplayName string
+	Message     string
 }
 
 // HandleSuccess serves the success page.
 func (h *PageHandler) HandleSuccess(w http.ResponseWriter, r *http.Request) {
+	message := r.URL.Query().Get("message")
+	if message == "" {
+		message = "Your Discord account has been successfully linked!"
+	}
+
 	data := SuccessPageData{
 		BasePath:    h.basePath,
 		DiscordID:   r.URL.Query().Get("discord_id"),
 		DisplayName: r.URL.Query().Get("display_name"),
+		Message:     message,
 	}
 
 	h.render(w, "success.html", data)

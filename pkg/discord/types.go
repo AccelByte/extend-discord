@@ -138,6 +138,15 @@ const (
 	MessageFlagEphemeral = 1 << 6 // 64 - Only visible to the user who triggered the interaction
 )
 
+// Channel represents a Discord channel (guild text, voice, category, etc.).
+type Channel struct {
+	ID       string `json:"id"`
+	Type     int    `json:"type"`     // 0=text, 2=voice, 4=category
+	GuildID  string `json:"guild_id"`
+	Name     string `json:"name"`
+	ParentID string `json:"parent_id,omitempty"`
+}
+
 // Embed represents a Discord embed message.
 type Embed struct {
 	Title       string       `json:"title,omitempty"`

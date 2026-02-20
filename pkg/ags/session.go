@@ -15,13 +15,16 @@ import (
 	"github.com/AccelByte/accelbyte-go-sdk/services-api/pkg/service/session"
 	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclient/game_session"
 	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclient/party"
+	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclient/session_storage"
 	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclientmodels"
+	openapiclient "github.com/go-openapi/runtime/client"
 )
 
 // SessionClient wraps the AGS Session SDK for creating game sessions and querying parties.
 type SessionClient struct {
-	gameSessionService *session.GameSessionService
-	partyService       *session.PartyService
+	gameSessionService    *session.GameSessionService
+	partyService          *session.PartyService
+	sessionStorageService *session.SessionStorageService
 }
 
 // UserPartyInfo contains information about a user's party membership.
@@ -45,9 +48,15 @@ func NewSessionClient(tokenRepo repository.TokenRepository, configRepo repositor
 		TokenRepository: tokenRepo,
 	}
 
+	sessionStorageService := &session.SessionStorageService{
+		Client:          client,
+		TokenRepository: tokenRepo,
+	}
+
 	return &SessionClient{
-		gameSessionService: gameSessionService,
-		partyService:       partyService,
+		gameSessionService:    gameSessionService,
+		partyService:          partyService,
+		sessionStorageService: sessionStorageService,
 	}
 }
 
@@ -179,4 +188,102 @@ func (c *SessionClient) CreateMatchSession(
 	}
 
 	return c.gameSessionService.CreateGameSessionShort(&params)
+}
+
+// CreateParty creates an AGS Session Party with the given configuration template.
+// The leaderID becomes the party leader.
+func (c *SessionClient) CreateParty(
+	ctx context.Context,
+	configName string,
+	leaderID string,
+) (*sessionclientmodels.ApimodelsPartySessionResponse, error) {
+	namespace := os.Getenv("AB_NAMESPACE")
+
+	emptyStr := ""
+	members := []*sessionclientmodels.ApimodelsRequestMember{
+		{
+			ID:             &leaderID,
+			PlatformID:     &emptyStr,
+			PlatformUserID: &emptyStr,
+		},
+	}
+
+	body := &sessionclientmodels.ApimodelsCreatePartyRequest{
+		ConfigurationName: &configName,
+		Members:           members,
+	}
+
+	params := &party.PublicCreatePartyParams{
+		Body:      body,
+		Namespace: namespace,
+	}
+	params.Context = ctx
+
+	return c.partyService.PublicCreatePartyShort(params)
+}
+
+// JoinPartyByCode joins a user to a party using the party's join code.
+func (c *SessionClient) JoinPartyByCode(
+	ctx context.Context,
+	joinCode string,
+) (*sessionclientmodels.ApimodelsPartySessionResponse, error) {
+	namespace := os.Getenv("AB_NAMESPACE")
+
+	body := &sessionclientmodels.ApimodelsJoinByCodeRequest{
+		Code: &joinCode,
+	}
+
+	params := &party.PublicPartyJoinCodeParams{
+		Body:      body,
+		Namespace: namespace,
+	}
+	params.Context = ctx
+
+	return c.partyService.PublicPartyJoinCodeShort(params)
+}
+
+// JoinPartyByCodeAsUser joins a user to a party using an explicit user access token.
+func (c *SessionClient) JoinPartyByCodeAsUser(
+	ctx context.Context,
+	joinCode string,
+	accessToken string,
+) (*sessionclientmodels.ApimodelsPartySessionResponse, error) {
+	if accessToken == "" {
+		return nil, fmt.Errorf("access token is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	body := &sessionclientmodels.ApimodelsJoinByCodeRequest{
+		Code: &joinCode,
+	}
+
+	params := &party.PublicPartyJoinCodeParams{
+		Body:      body,
+		Namespace: namespace,
+	}
+	params.Context = ctx
+	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	return c.partyService.PublicPartyJoinCodeShort(params)
+}
+
+// UpdatePartySessionStorage stores metadata in the party's session storage.
+func (c *SessionClient) UpdatePartySessionStorage(
+	ctx context.Context,
+	partyID string,
+	userID string,
+	data map[string]interface{},
+) error {
+	namespace := os.Getenv("AB_NAMESPACE")
+
+	params := &session_storage.PublicUpdateInsertPartySessionStorageParams{
+		Body:      data,
+		Namespace: namespace,
+		PartyID:   partyID,
+		UserID:    userID,
+	}
+	params.Context = ctx
+
+	_, err := c.sessionStorageService.PublicUpdateInsertPartySessionStorageShort(params)
+	return err
 }

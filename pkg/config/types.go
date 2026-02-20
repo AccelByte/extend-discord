@@ -24,6 +24,7 @@ type CloudSaveConfig struct {
 	LeaderboardPost *LeaderboardPostConfig     `json:"leaderboardPost,omitempty"`
 	Match           *MatchCloudSaveConfig      `json:"match,omitempty"`
 	GameLaunch      *GameLaunchCloudSaveConfig `json:"gameLaunch,omitempty"`
+	Party           *PartyCloudSaveConfig      `json:"party,omitempty"`
 	Meta            *RecordMeta                `json:"__META,omitempty"`
 }
 
@@ -68,6 +69,16 @@ type MatchCloudSaveConfig struct {
 	PartyConfigurationName string `json:"party_configuration_name"`
 	// VersusConfigurationName is the AGS session configuration template name for /versus command.
 	VersusConfigurationName string `json:"versus_configuration_name"`
+}
+
+// PartyCloudSaveConfig contains configuration for the /create-party command.
+type PartyCloudSaveConfig struct {
+	// Enabled controls whether the /create-party command is available.
+	Enabled bool `json:"enabled"`
+	// SessionTemplateName is the AGS session configuration template name for party creation.
+	SessionTemplateName string `json:"session_template_name"`
+	// VoiceChannelCategory is the Discord category name for party voice channels.
+	VoiceChannelCategory string `json:"voice_channel_category"`
 }
 
 // GameLaunchCloudSaveConfig contains configuration for the Launch Game button.
