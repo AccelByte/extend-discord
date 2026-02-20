@@ -17,12 +17,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"extend-discord/pkg/ags"
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/usertoken"
+	"extend-discord/pkg/workflow"
 
 	"github.com/AccelByte/accelbyte-go-sdk/session-sdk/pkg/sessionclientmodels"
 )
@@ -43,12 +45,33 @@ type Handler struct {
 	matchConfigGetter      func() *config.MatchCloudSaveConfig
 	gameLaunchConfigGetter func() *config.GameLaunchCloudSaveConfig
 	partyConfigGetter      func() *config.PartyCloudSaveConfig
+	partySessionOps        PartySessionOps
+	partyUserResolver      func(ctx context.Context, discordUserID string) (string, error)
+	partyCache             PartyCache
+	partyVoiceMu           sync.RWMutex
+	partyVoiceChannels     map[string]string // partyID -> voiceChannelID
 	launchRedirectBaseURL  string
 }
 
 // UserAccessTokenProvider returns user-scoped AGS access tokens.
 type UserAccessTokenProvider interface {
 	GetAccessTokenForUser(ctx context.Context, userID string) (string, error)
+}
+
+// PartySessionOps handles party lifecycle operations with user-scoped auth.
+type PartySessionOps interface {
+	JoinUsersParty(ctx context.Context, actorUserID, targetUserID string) error
+	LeaveOwnParty(ctx context.Context, actorUserID string) error
+	KickFromOwnParty(
+		ctx context.Context,
+		actorUserID, targetUserID, guildID, targetDiscordID string,
+	) (warning string, err error)
+}
+
+// PartyCache stores/retrieves party metadata used across command flows and restarts.
+type PartyCache interface {
+	SetPartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) error
+	GetPartyVoiceChannelID(ctx context.Context, partyID string) (string, error)
 }
 
 // NewHandler creates a new Discord interaction handler.
@@ -112,9 +135,19 @@ func (h *Handler) SetLaunchRedirectBaseURL(baseURL string) {
 	h.launchRedirectBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 }
 
-// SetPartyService sets the party config getter for /create-party.
+// SetPartyService sets the party config getter for party creation commands (/party create, /create-party).
 func (h *Handler) SetPartyService(partyConfigGetter func() *config.PartyCloudSaveConfig) {
 	h.partyConfigGetter = partyConfigGetter
+}
+
+// SetPartySessionOps sets reusable party session operations.
+func (h *Handler) SetPartySessionOps(ops PartySessionOps) {
+	h.partySessionOps = ops
+}
+
+// SetPartyCache sets CloudSave-backed party metadata cache.
+func (h *Handler) SetPartyCache(cache PartyCache) {
+	h.partyCache = cache
 }
 
 // ServeHTTP implements http.Handler.
@@ -193,6 +226,8 @@ func (h *Handler) handlePing(w http.ResponseWriter) {
 	h.sendResponse(w, response)
 }
 
+const discordOptionTypeSubcommand = 1
+
 // handleApplicationCommand handles slash commands.
 func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
 	if interaction.Data == nil {
@@ -217,11 +252,43 @@ func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseW
 		h.handleRankCommand(ctx, w, interaction)
 	case "match":
 		h.handleMatchCommand(ctx, w, interaction)
+	case "party":
+		h.handlePartyCommand(ctx, w, interaction)
 	case "create-party", "create_party", "createparty":
+		// Backward compatibility while slash command registration migrates to /party create.
 		h.handleCreatePartyCommand(ctx, w, interaction)
 	default:
 		h.logger.Warn("unknown command", "command", commandName)
 		h.sendTextResponse(w, "Unknown command")
+	}
+}
+
+// handlePartyCommand handles the /party command and routes supported subcommands.
+func (h *Handler) handlePartyCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if interaction == nil || interaction.Data == nil || len(interaction.Data.Options) == 0 {
+		h.sendEphemeralResponse(w, "Invalid subcommand. Use /party create|join|leave|kick|invite.")
+		return
+	}
+
+	subcommand := interaction.Data.Options[0]
+	if subcommand.Type != discordOptionTypeSubcommand {
+		h.sendEphemeralResponse(w, "Invalid subcommand. Use /party create|join|leave|kick|invite.")
+		return
+	}
+
+	switch subcommand.Name {
+	case "create":
+		h.handleCreatePartyCommand(ctx, w, interaction)
+	case "join":
+		h.handlePartyJoinCommand(ctx, w, interaction)
+	case "leave":
+		h.handlePartyLeaveCommand(ctx, w, interaction)
+	case "kick":
+		h.handlePartyKickCommand(ctx, w, interaction)
+	case "invite":
+		h.handlePartyInviteCommand(ctx, w, interaction)
+	default:
+		h.sendEphemeralResponse(w, "Invalid subcommand. Use /party create|join|leave|kick|invite.")
 	}
 }
 
@@ -644,6 +711,11 @@ func (h *Handler) handlePartyAccept(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
+	voiceChannelID = normalizeVoiceChannelID(voiceChannelID)
+	if voiceChannelID == "" {
+		voiceChannelID = h.resolvePartyVoiceChannelID(ctx, partyID)
+	}
+
 	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *clickerUser.UserID)
 	if err != nil {
 		if errors.Is(err, usertoken.ErrUserAuthRequired) {
@@ -667,7 +739,11 @@ func (h *Handler) handlePartyAccept(ctx context.Context, w http.ResponseWriter, 
 		"ags_id", *clickerUser.UserID,
 	)
 
-	h.sendComponentUpdateResponse(w, "You joined the party!", disabledPartyButtons(customID))
+	successMessage := "You joined the party!"
+	if voiceChannelID != "" {
+		successMessage = fmt.Sprintf("You joined the party! Join voice: <#%s>", voiceChannelID)
+	}
+	h.sendComponentUpdateResponse(w, successMessage, disabledPartyButtons(customID))
 
 	go func() {
 		bgCtx := context.Background()
@@ -774,17 +850,22 @@ func (h *Handler) resumePartyAcceptAction(
 		return "", fmt.Errorf("join party by code: %w", err)
 	}
 
-	if action.GuildID != "" && action.VoiceChannelID != "" && h.discordClient != nil {
-		if err := h.discordClient.MoveUserToVoiceChannel(ctx, action.GuildID, discordUserID, action.VoiceChannelID); err != nil {
+	voiceChannelID := normalizeVoiceChannelID(action.VoiceChannelID)
+	if voiceChannelID == "" {
+		voiceChannelID = h.resolvePartyVoiceChannelID(ctx, action.PartyID)
+	}
+
+	if action.GuildID != "" && voiceChannelID != "" && h.discordClient != nil {
+		if err := h.discordClient.MoveUserToVoiceChannel(ctx, action.GuildID, discordUserID, voiceChannelID); err != nil {
 			if isUserNotConnectedToVoiceError(err) {
 				h.logger.Info("oauth action user is not connected to voice; sending manual-join reminder",
 					"discord_id", discordUserID,
-					"voice_channel_id", action.VoiceChannelID,
+					"voice_channel_id", voiceChannelID,
 				)
 				if dmErr := h.sendDMToUser(
 					ctx,
 					discordUserID,
-					fmt.Sprintf("You joined the party. Please join voice channel <#%s> manually.", action.VoiceChannelID),
+					fmt.Sprintf("You joined the party. Please join voice channel <#%s> manually.", voiceChannelID),
 				); dmErr != nil {
 					h.logger.Warn("failed to send manual voice-join reminder DM", "error", dmErr, "discord_id", discordUserID)
 				}
@@ -799,6 +880,10 @@ func (h *Handler) resumePartyAcceptAction(
 		"discord_id", discordUserID,
 		"ags_id", agsUserID,
 	)
+
+	if voiceChannelID != "" {
+		return fmt.Sprintf("Party joined successfully. Join voice: <#%s>.", voiceChannelID), nil
+	}
 
 	return "Party joined successfully. You can return to Discord.", nil
 }
@@ -1394,6 +1479,37 @@ func (h *Handler) sendEphemeralResponse(w http.ResponseWriter, content string) {
 	h.sendResponse(w, response)
 }
 
+func (h *Handler) sendOAuthConsentResponse(w http.ResponseWriter, discordUserID, content string) {
+	if h.linkHandler == nil {
+		h.sendEphemeralResponse(w, "Authorization required. Use /link first, then retry.")
+		return
+	}
+
+	oauthURL := h.linkHandler.GenerateOAuthURL(discordUserID)
+	response := InteractionResponse{
+		Type: InteractionResponseTypeChannelMessageWithSource,
+		Data: &InteractionResponseData{
+			Content: content,
+			Flags:   MessageFlagEphemeral,
+			Components: []Component{
+				{
+					Type: ComponentTypeActionRow,
+					Components: []Component{
+						{
+							Type:  ComponentTypeButton,
+							Style: ButtonStyleLink,
+							Label: "Authorize",
+							URL:   oauthURL,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	h.sendResponse(w, response)
+}
+
 // sendTextResponse sends a simple text message response.
 func (h *Handler) sendTextResponse(w http.ResponseWriter, content string) {
 	response := InteractionResponse{
@@ -1417,9 +1533,10 @@ func (h *Handler) sendResponse(w http.ResponseWriter, response InteractionRespon
 	}
 }
 
-// handleCreatePartyCommand handles the /create-party slash command.
+// handleCreatePartyCommand handles party creation slash commands.
+// Supports both legacy /create-party and new /party create payload shapes.
 func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.sessionClient == nil || h.discordClient == nil || h.iamClient == nil || h.partyConfigGetter == nil {
+	if h.sessionClient == nil || h.discordClient == nil || h.iamClient == nil || h.partyConfigGetter == nil || h.userTokenProvider == nil {
 		h.logger.Error("party dependencies not configured")
 		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
 		return
@@ -1440,7 +1557,7 @@ func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseW
 	// Extract all mentioned user IDs from options (type 6 = USER)
 	var memberDiscordIDs []string
 	seen := map[string]bool{leaderDiscordID: true}
-	for _, opt := range interaction.Data.Options {
+	for _, opt := range createPartyMemberOptions(interaction) {
 		uid, ok := opt.Value.(string)
 		if !ok || uid == "" || seen[uid] {
 			continue
@@ -1471,6 +1588,20 @@ func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseW
 	}
 
 	leaderAGSID := agsUserMap[leaderDiscordID]
+	leaderAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, leaderAGSID)
+	if err != nil {
+		if errors.Is(err, usertoken.ErrUserAuthRequired) {
+			h.sendOAuthConsentResponse(w, leaderDiscordID, "Authorization required to create and join party. Please authorize and run /party create again.")
+			return
+		}
+		h.logger.Error("failed to get leader user access token for party create",
+			"error", err,
+			"leader_discord_id", leaderDiscordID,
+			"leader_ags_id", leaderAGSID,
+		)
+		h.sendEphemeralResponse(w, "Failed to authorize your account for party creation. Please try again.")
+		return
+	}
 
 	// Respond immediately with a public message
 	h.sendTextResponse(w, fmt.Sprintf("<@%s> is creating a party...", leaderDiscordID))
@@ -1489,8 +1620,418 @@ func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseW
 	go func() {
 		bgCtx := context.Background()
 		h.createPartyAsync(bgCtx, partyCfg, leaderDiscordID, leaderAGSID, leaderDisplayName,
-			memberDiscordIDs, agsUserMap, guildID, channelID)
+			leaderAccessToken, memberDiscordIDs, agsUserMap, guildID, channelID)
 	}()
+}
+
+func (h *Handler) handlePartyJoinCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.partyConfigGetter == nil {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+	partyCfg := h.partyConfigGetter()
+	if partyCfg == nil || !partyCfg.Enabled {
+		h.sendEphemeralResponse(w, "Party feature is not enabled. Please contact an administrator.")
+		return
+	}
+
+	ops := h.getPartySessionOps()
+	if ops == nil || (h.iamClient == nil && h.partyUserResolver == nil) {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+
+	actorDiscordID := extractDiscordUserID(interaction)
+	if actorDiscordID == "" {
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	targetDiscordID, ok := partyTargetDiscordUserID(interaction, "join")
+	if !ok {
+		h.sendEphemeralResponse(w, "Please mention a user to join.")
+		return
+	}
+
+	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		return
+	}
+	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Target user has not linked their account yet.")
+		return
+	}
+
+	if err = ops.JoinUsersParty(ctx, actorAGSID, targetAGSID); err != nil {
+		switch {
+		case errors.Is(err, workflow.ErrActorAlreadyInParty):
+			h.sendEphemeralResponse(w, "You are already in a party. Use /party leave first.")
+		case errors.Is(err, workflow.ErrTargetNotInParty):
+			h.sendEphemeralResponse(w, "That user is not currently in a party.")
+		case errors.Is(err, usertoken.ErrUserAuthRequired):
+			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to join party actions.")
+		default:
+			h.logger.Error("failed to join target user's party", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
+			h.sendEphemeralResponse(w, "Failed to join party. Please try again.")
+		}
+		return
+	}
+
+	h.sendEphemeralResponse(w, fmt.Sprintf("You joined <@%s>'s party.", targetDiscordID))
+}
+
+func (h *Handler) handlePartyLeaveCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.partyConfigGetter == nil {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+	partyCfg := h.partyConfigGetter()
+	if partyCfg == nil || !partyCfg.Enabled {
+		h.sendEphemeralResponse(w, "Party feature is not enabled. Please contact an administrator.")
+		return
+	}
+
+	ops := h.getPartySessionOps()
+	if ops == nil || (h.iamClient == nil && h.partyUserResolver == nil) {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+
+	actorDiscordID := extractDiscordUserID(interaction)
+	if actorDiscordID == "" {
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		return
+	}
+
+	if err = ops.LeaveOwnParty(ctx, actorAGSID); err != nil {
+		switch {
+		case errors.Is(err, workflow.ErrActorNotInParty):
+			h.sendEphemeralResponse(w, "You are not currently in a party.")
+		case errors.Is(err, usertoken.ErrUserAuthRequired):
+			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to leave party actions.")
+		default:
+			h.logger.Error("failed to leave party", "error", err, "actor_discord_id", actorDiscordID)
+			h.sendEphemeralResponse(w, "Failed to leave party. Please try again.")
+		}
+		return
+	}
+
+	h.sendEphemeralResponse(w, "You left your party.")
+}
+
+func (h *Handler) handlePartyKickCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.partyConfigGetter == nil {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+	partyCfg := h.partyConfigGetter()
+	if partyCfg == nil || !partyCfg.Enabled {
+		h.sendEphemeralResponse(w, "Party feature is not enabled. Please contact an administrator.")
+		return
+	}
+
+	ops := h.getPartySessionOps()
+	if ops == nil || (h.iamClient == nil && h.partyUserResolver == nil) {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+
+	actorDiscordID := extractDiscordUserID(interaction)
+	if actorDiscordID == "" {
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	targetDiscordID, ok := partyTargetDiscordUserID(interaction, "kick")
+	if !ok {
+		h.sendEphemeralResponse(w, "Please mention a user to kick.")
+		return
+	}
+
+	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		return
+	}
+	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Target user has not linked their account yet.")
+		return
+	}
+
+	warning, err := ops.KickFromOwnParty(ctx, actorAGSID, targetAGSID, interaction.GuildID, targetDiscordID)
+	if err != nil {
+		switch {
+		case errors.Is(err, workflow.ErrSelfKickNotAllowed):
+			h.sendEphemeralResponse(w, "You cannot kick yourself. Use /party leave.")
+		case errors.Is(err, workflow.ErrActorNotInParty):
+			h.sendEphemeralResponse(w, "You are not currently in a party.")
+		case errors.Is(err, workflow.ErrTargetNotInParty):
+			h.sendEphemeralResponse(w, "That user is not currently in a party.")
+		case errors.Is(err, workflow.ErrPartyMismatch):
+			h.sendEphemeralResponse(w, "That user is not in your party.")
+		case errors.Is(err, workflow.ErrNotPartyLeader):
+			h.sendEphemeralResponse(w, "Only the party leader can kick members.")
+		case errors.Is(err, usertoken.ErrUserAuthRequired):
+			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to kick party members.")
+		default:
+			h.logger.Error("failed to kick party member", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
+			h.sendEphemeralResponse(w, "Failed to kick party member. Please try again.")
+		}
+		return
+	}
+
+	msg := fmt.Sprintf("Removed <@%s> from the party.", targetDiscordID)
+	if warning != "" {
+		msg = msg + " " + warning
+	}
+	h.sendEphemeralResponse(w, msg)
+}
+
+func (h *Handler) handlePartyInviteCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	if h.partyConfigGetter == nil {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+	partyCfg := h.partyConfigGetter()
+	if partyCfg == nil || !partyCfg.Enabled {
+		h.sendEphemeralResponse(w, "Party feature is not enabled. Please contact an administrator.")
+		return
+	}
+	if h.sessionClient == nil || h.iamClient == nil || h.userTokenProvider == nil || h.discordClient == nil {
+		h.logger.Error("party dependencies not configured")
+		h.sendEphemeralResponse(w, "Party feature is not configured. Please contact an administrator.")
+		return
+	}
+
+	inviterDiscordID := extractDiscordUserID(interaction)
+	if inviterDiscordID == "" {
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
+	targetDiscordID, ok := partyTargetDiscordUserID(interaction, "invite")
+	if !ok {
+		h.sendEphemeralResponse(w, "Please mention a user to invite.")
+		return
+	}
+	if targetDiscordID == inviterDiscordID {
+		h.sendEphemeralResponse(w, "You cannot invite yourself.")
+		return
+	}
+
+	inviterAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, inviterDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
+		return
+	}
+	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
+	if err != nil {
+		h.sendEphemeralResponse(w, "That user has not linked their account.")
+		return
+	}
+
+	targetPartyInfo, err := h.sessionClient.GetUserPartyInfo(ctx, targetAGSID)
+	if err != nil {
+		h.logger.Error("failed to query target party info for invite",
+			"error", err,
+			"inviter_discord_id", inviterDiscordID,
+			"target_discord_id", targetDiscordID,
+			"target_ags_id", targetAGSID,
+		)
+		h.sendEphemeralResponse(w, "Failed to check target party status. Please try again.")
+		return
+	}
+	if targetPartyInfo != nil && targetPartyInfo.PartyID != "" {
+		h.sendEphemeralResponse(w, "That user is already in a party.")
+		return
+	}
+
+	inviterAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, inviterAGSID)
+	if err != nil {
+		if errors.Is(err, usertoken.ErrUserAuthRequired) {
+			h.sendOAuthConsentResponse(w, inviterDiscordID, "Authorization required to invite party members. Please authorize and run /party invite again.")
+			return
+		}
+		h.logger.Error("failed to get inviter access token for party invite",
+			"error", err,
+			"inviter_discord_id", inviterDiscordID,
+			"inviter_ags_id", inviterAGSID,
+		)
+		h.sendEphemeralResponse(w, "Failed to authorize your account. Please try again.")
+		return
+	}
+
+	currentParty, err := h.sessionClient.GetCurrentPartyAsUser(ctx, inviterAccessToken)
+	if err != nil {
+		h.logger.Error("failed to query inviter current party",
+			"error", err,
+			"inviter_discord_id", inviterDiscordID,
+			"inviter_ags_id", inviterAGSID,
+		)
+		h.sendEphemeralResponse(w, "Failed to check your party. Please try again.")
+		return
+	}
+	if currentParty == nil || currentParty.ID == nil || *currentParty.ID == "" {
+		h.sendEphemeralResponse(w, "You are not currently in a party.")
+		return
+	}
+	if currentParty.LeaderID == nil || *currentParty.LeaderID != inviterAGSID {
+		h.sendEphemeralResponse(w, "Only the party leader can invite members.")
+		return
+	}
+
+	partyID := *currentParty.ID
+	joinCode := ""
+	if currentParty.Code != nil {
+		joinCode = *currentParty.Code
+	}
+	if joinCode == "" {
+		joinCode, err = h.sessionClient.EnsurePartyJoinCodeAsUser(ctx, partyID, inviterAccessToken)
+		if err != nil {
+			h.logger.Error("failed to ensure party join code for invite",
+				"error", err,
+				"party_id", partyID,
+				"inviter_discord_id", inviterDiscordID,
+			)
+			h.sendEphemeralResponse(w, "Failed to prepare party invite. Please try again.")
+			return
+		}
+	}
+
+	voiceChannelID := h.resolvePartyVoiceChannelID(ctx, partyID)
+	h.sendEphemeralResponse(w, fmt.Sprintf("Processing invitation for <@%s>.", targetDiscordID))
+
+	go func() {
+		dmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if dmErr := h.sendPartyInviteDM(
+			dmCtx,
+			inviterDiscordID,
+			targetDiscordID,
+			partyID,
+			joinCode,
+			interaction.GuildID,
+			voiceChannelID,
+		); dmErr != nil {
+			h.logger.Error("failed to send party invite DM",
+				"error", dmErr,
+				"party_id", partyID,
+				"inviter_discord_id", inviterDiscordID,
+				"target_discord_id", targetDiscordID,
+			)
+		}
+	}()
+}
+
+func (h *Handler) getPartySessionOps() PartySessionOps {
+	if h.partySessionOps != nil {
+		return h.partySessionOps
+	}
+	if h.sessionClient == nil || h.userTokenProvider == nil {
+		return nil
+	}
+	return workflow.NewSessionOps(h.sessionClient, h.sessionClient, h.userTokenProvider, h.discordClient)
+}
+
+func normalizeVoiceChannelID(voiceChannelID string) string {
+	voiceChannelID = strings.TrimSpace(voiceChannelID)
+	if voiceChannelID == "" || voiceChannelID == "_" {
+		return ""
+	}
+	return voiceChannelID
+}
+
+func (h *Handler) resolvePartyVoiceChannelID(ctx context.Context, partyID string) string {
+	if voiceChannelID := h.getPartyVoiceChannel(partyID); voiceChannelID != "" {
+		return voiceChannelID
+	}
+	if h.partyCache == nil || partyID == "" {
+		return ""
+	}
+
+	voiceChannelID, err := h.partyCache.GetPartyVoiceChannelID(ctx, partyID)
+	if err != nil {
+		h.logger.Warn("failed to resolve party voice channel from cache", "error", err, "party_id", partyID)
+		return ""
+	}
+	voiceChannelID = normalizeVoiceChannelID(voiceChannelID)
+	if voiceChannelID != "" {
+		h.setPartyVoiceChannel(partyID, voiceChannelID)
+	}
+	return voiceChannelID
+}
+
+func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) {
+	if h.partyCache == nil || partyID == "" {
+		return
+	}
+	if err := h.partyCache.SetPartyMetadata(ctx, partyID, guildID, voiceChannelID, leaderDiscordID); err != nil {
+		h.logger.Warn(
+			"failed to cache party metadata",
+			"error", err,
+			"party_id", partyID,
+			"guild_id", guildID,
+			"voice_channel_id", voiceChannelID,
+		)
+	}
+}
+
+func (h *Handler) setPartyVoiceChannel(partyID, voiceChannelID string) {
+	if partyID == "" || voiceChannelID == "" {
+		return
+	}
+	h.partyVoiceMu.Lock()
+	defer h.partyVoiceMu.Unlock()
+	if h.partyVoiceChannels == nil {
+		h.partyVoiceChannels = make(map[string]string)
+	}
+	h.partyVoiceChannels[partyID] = voiceChannelID
+}
+
+func (h *Handler) getPartyVoiceChannel(partyID string) string {
+	if partyID == "" {
+		return ""
+	}
+	h.partyVoiceMu.RLock()
+	defer h.partyVoiceMu.RUnlock()
+	if h.partyVoiceChannels == nil {
+		return ""
+	}
+	return h.partyVoiceChannels[partyID]
+}
+
+func (h *Handler) resolveAGSUserIDByDiscordID(ctx context.Context, discordUserID string) (string, error) {
+	if h.partyUserResolver != nil {
+		return h.partyUserResolver(ctx, discordUserID)
+	}
+	if h.iamClient == nil {
+		return "", fmt.Errorf("iam client is not configured")
+	}
+	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
+	if err != nil {
+		return "", fmt.Errorf("resolve AGS user by discord id: %w", err)
+	}
+	if user == nil || user.UserID == nil || *user.UserID == "" {
+		return "", fmt.Errorf("discord user %s is not linked to an AGS account", discordUserID)
+	}
+	return *user.UserID, nil
 }
 
 // resolveDiscordUsersToAGS resolves Discord user IDs to AGS user IDs in parallel.
@@ -1535,6 +2076,7 @@ func (h *Handler) createPartyAsync(
 	ctx context.Context,
 	partyCfg *config.PartyCloudSaveConfig,
 	leaderDiscordID, leaderAGSID, leaderDisplayName string,
+	leaderAccessToken string,
 	memberDiscordIDs []string,
 	agsUserMap map[string]string,
 	guildID, channelID string,
@@ -1561,6 +2103,27 @@ func (h *Handler) createPartyAsync(
 		"join_code", joinCode,
 		"leader", leaderDiscordID,
 	)
+	h.cachePartyMetadata(ctx, partyID, guildID, "", leaderDiscordID)
+
+	// 1b. Ensure leader is an active joined member (not just invited).
+	if joinCode == "" {
+		h.logger.Error("missing join code for created party", "party_id", partyID, "leader", leaderDiscordID)
+		_ = h.discordClient.SendMessage(ctx, channelID, "Failed to finalize party setup: missing join code.", nil)
+		return
+	}
+	if _, err = h.sessionClient.JoinPartyByCodeAsUser(ctx, joinCode, leaderAccessToken); err != nil {
+		h.logger.Error("failed to auto-join leader to created party",
+			"error", err,
+			"party_id", partyID,
+			"leader", leaderDiscordID,
+			"leader_ags_id", leaderAGSID,
+		)
+		_ = h.discordClient.SendMessage(ctx, channelID,
+			fmt.Sprintf("Party was created but <@%s> could not be joined automatically. Please run /link and retry /party create.", leaderDiscordID),
+			nil,
+		)
+		return
+	}
 
 	// 2. Create Discord voice channel
 	categoryRef := partyCfg.VoiceChannelCategory
@@ -1583,6 +2146,8 @@ func (h *Handler) createPartyAsync(
 		} else {
 			voiceChannelID = voiceChannel.ID
 			h.logger.Info("voice channel created", "channel_id", voiceChannelID, "name", voiceChannelName)
+			h.setPartyVoiceChannel(partyID, voiceChannelID)
+			h.cachePartyMetadata(ctx, partyID, guildID, voiceChannelID, leaderDiscordID)
 
 			if moveErr := h.discordClient.MoveUserToVoiceChannel(ctx, guildID, leaderDiscordID, voiceChannelID); moveErr != nil {
 				h.logger.Warn("could not move leader to voice channel (may not be in voice)", "error", moveErr)
@@ -1612,6 +2177,53 @@ func (h *Handler) createPartyAsync(
 			)
 		}
 	}
+}
+
+func createPartyMemberOptions(interaction *Interaction) []InteractionDataOption {
+	if interaction == nil || interaction.Data == nil {
+		return nil
+	}
+
+	options := interaction.Data.Options
+	if len(options) == 0 {
+		return nil
+	}
+
+	// New command format: /party create member1:...
+	if options[0].Type == discordOptionTypeSubcommand && options[0].Name == "create" {
+		return options[0].Options
+	}
+
+	// Legacy command format: /create-party member1:...
+	return options
+}
+
+func partySubcommandOptions(interaction *Interaction, subcommandName string) []InteractionDataOption {
+	if interaction == nil || interaction.Data == nil {
+		return nil
+	}
+	options := interaction.Data.Options
+	if len(options) == 0 {
+		return nil
+	}
+	first := options[0]
+	if first.Type == discordOptionTypeSubcommand && first.Name == subcommandName {
+		return first.Options
+	}
+	return nil
+}
+
+func partyTargetDiscordUserID(interaction *Interaction, subcommandName string) (string, bool) {
+	options := partySubcommandOptions(interaction, subcommandName)
+	if len(options) == 0 {
+		return "", false
+	}
+	for _, opt := range options {
+		if uid, ok := opt.Value.(string); ok && uid != "" {
+			return uid, true
+		}
+	}
+	return "", false
 }
 
 func (h *Handler) findOrCreateCategory(ctx context.Context, guildID, categoryRef string) (string, error) {

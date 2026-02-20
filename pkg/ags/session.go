@@ -267,6 +267,158 @@ func (c *SessionClient) JoinPartyByCodeAsUser(
 	return c.partyService.PublicPartyJoinCodeShort(params)
 }
 
+// JoinPartyAsUser joins a user to a party using an explicit user access token.
+func (c *SessionClient) JoinPartyAsUser(ctx context.Context, partyID, accessToken string) error {
+	if accessToken == "" {
+		return fmt.Errorf("access token is required")
+	}
+	if partyID == "" {
+		return fmt.Errorf("party ID is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	params := &party.PublicPartyJoinParams{
+		Namespace: namespace,
+		PartyID:   partyID,
+	}
+	params.Context = ctx
+	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	if _, err := c.partyService.PublicPartyJoinShort(params); err != nil {
+		return fmt.Errorf("join party: %w", err)
+	}
+	return nil
+}
+
+// LeavePartyAsUser leaves a party using an explicit user access token.
+func (c *SessionClient) LeavePartyAsUser(ctx context.Context, partyID, accessToken string) error {
+	if accessToken == "" {
+		return fmt.Errorf("access token is required")
+	}
+	if partyID == "" {
+		return fmt.Errorf("party ID is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	params := &party.PublicPartyLeaveParams{
+		Namespace: namespace,
+		PartyID:   partyID,
+	}
+	params.Context = ctx
+	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	if err := c.partyService.PublicPartyLeaveShort(params); err != nil {
+		return fmt.Errorf("leave party: %w", err)
+	}
+	return nil
+}
+
+// KickPartyMemberAsUser kicks a party member using an explicit user access token.
+func (c *SessionClient) KickPartyMemberAsUser(ctx context.Context, partyID, targetUserID, accessToken string) error {
+	if accessToken == "" {
+		return fmt.Errorf("access token is required")
+	}
+	if partyID == "" {
+		return fmt.Errorf("party ID is required")
+	}
+	if targetUserID == "" {
+		return fmt.Errorf("target user ID is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	params := &party.PublicPartyKickParams{
+		Namespace: namespace,
+		PartyID:   partyID,
+		UserID:    targetUserID,
+	}
+	params.Context = ctx
+	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	if _, err := c.partyService.PublicPartyKickShort(params); err != nil {
+		return fmt.Errorf("kick party member: %w", err)
+	}
+	return nil
+}
+
+// GetCurrentPartyAsUser queries the caller's current joined party with a user access token.
+func (c *SessionClient) GetCurrentPartyAsUser(
+	ctx context.Context,
+	accessToken string,
+) (*sessionclientmodels.ApimodelsPartySessionResponse, error) {
+	if accessToken == "" {
+		return nil, fmt.Errorf("access token is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	status := "JOINED"
+	params := &party.PublicQueryMyPartiesParams{
+		Namespace: namespace,
+		Status:    &status,
+	}
+	params.Context = ctx
+	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	resp, err := c.partyService.PublicQueryMyPartiesShort(params)
+	if err != nil {
+		return nil, fmt.Errorf("query my parties: %w", err)
+	}
+	if resp == nil || len(resp.Data) == 0 {
+		return nil, nil
+	}
+	for _, p := range resp.Data {
+		if p != nil && p.ID != nil && p.IsActive != nil && *p.IsActive {
+			return p, nil
+		}
+	}
+	return nil, nil
+}
+
+// EnsurePartyJoinCodeAsUser ensures party join code exists and returns it.
+func (c *SessionClient) EnsurePartyJoinCodeAsUser(
+	ctx context.Context,
+	partyID string,
+	accessToken string,
+) (string, error) {
+	if accessToken == "" {
+		return "", fmt.Errorf("access token is required")
+	}
+	if partyID == "" {
+		return "", fmt.Errorf("party ID is required")
+	}
+
+	namespace := os.Getenv("AB_NAMESPACE")
+	getParams := &party.PublicGetPartyParams{
+		Namespace: namespace,
+		PartyID:   partyID,
+	}
+	getParams.Context = ctx
+	getParams.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	current, err := c.partyService.PublicGetPartyShort(getParams)
+	if err != nil {
+		return "", fmt.Errorf("get party: %w", err)
+	}
+	if current != nil && current.Code != nil && *current.Code != "" {
+		return *current.Code, nil
+	}
+
+	genParams := &party.PublicGeneratePartyCodeParams{
+		Namespace: namespace,
+		PartyID:   partyID,
+	}
+	genParams.Context = ctx
+	genParams.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+
+	updated, err := c.partyService.PublicGeneratePartyCodeShort(genParams)
+	if err != nil {
+		return "", fmt.Errorf("generate party code: %w", err)
+	}
+	if updated == nil || updated.Code == nil || *updated.Code == "" {
+		return "", fmt.Errorf("party join code is empty")
+	}
+	return *updated.Code, nil
+}
+
 // UpdatePartySessionStorage stores metadata in the party's session storage.
 func (c *SessionClient) UpdatePartySessionStorage(
 	ctx context.Context,

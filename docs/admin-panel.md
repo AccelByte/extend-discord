@@ -107,6 +107,22 @@ Configure session templates for the `/versus` and `/match` commands.
 
 These must match session templates configured in AGS Session service.
 
+### Party Configuration
+
+Configure `/party` command behavior (`create`, `join`, `leave`, `kick`, `invite`).
+
+| Field | Description |
+|-------|-------------|
+| Enable `/party` | Enable or disable party commands from Discord |
+| Session Template Name | AGS session template used when creating a party |
+| Voice Channel Category | Discord category **ID or name** where party voice channels are created |
+
+All party fields are required when saving. Empty `Session Template Name` or `Voice Channel Category` is rejected by the admin API.
+
+If the category value is a numeric Discord ID, the service resolves that ID directly and fails if it does not exist. If it is a name, the service uses an existing category with that name or creates it when missing.
+
+During party invite acceptance, if Discord returns `40032` ("Target user is not connected to voice"), the user is still joined to the AGS party and receives a DM reminder to join voice manually.
+
 ### Leaderboard Post Configuration
 
 Configure scheduled leaderboard posts to a Discord channel. This feature works with [AGS Extend Task Scheduler](https://docs.accelbyte.io) — create a scheduled task with **task name `leaderboardPost`** to trigger it.

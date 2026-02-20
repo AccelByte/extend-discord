@@ -35,9 +35,9 @@ type RecordMeta struct {
 const SetByServer = "SERVER"
 
 type RoleSyncCloudSaveConfig struct {
-	Mappings            []rolesync.EntitlementRoleMapping `json:"mappings"`
-	DiscordRoles        map[string]string                 `json:"discordRoles,omitempty"`        // name -> roleID
-	StatisticsMappings  []rolesync.StatisticsRoleMapping  `json:"statisticsMappings,omitempty"`  // statistics-based role mappings
+	Mappings           []rolesync.EntitlementRoleMapping `json:"mappings"`
+	DiscordRoles       map[string]string                 `json:"discordRoles,omitempty"`       // name -> roleID
+	StatisticsMappings []rolesync.StatisticsRoleMapping  `json:"statisticsMappings,omitempty"` // statistics-based role mappings
 }
 
 // RankCloudSaveConfig contains configuration for the /rank command.
@@ -51,7 +51,7 @@ type RankCloudSaveConfig struct {
 // LeaderboardPostConfig contains configuration for scheduled leaderboard posts.
 type LeaderboardPostConfig struct {
 	LeaderboardID string `json:"leaderboard_id"`
-	CycleID       string `json:"cycle_id,omitempty"`       // If set, fetch cycle rankings instead of all-time
+	CycleID       string `json:"cycle_id,omitempty"` // If set, fetch cycle rankings instead of all-time
 	ChannelID     string `json:"channel_id"`
 	TopN          int    `json:"top_n"`
 	EmbedTitle    string `json:"embed_title,omitempty"`
@@ -71,13 +71,13 @@ type MatchCloudSaveConfig struct {
 	VersusConfigurationName string `json:"versus_configuration_name"`
 }
 
-// PartyCloudSaveConfig contains configuration for the /create-party command.
+// PartyCloudSaveConfig contains configuration for party creation commands (/party create and /create-party).
 type PartyCloudSaveConfig struct {
-	// Enabled controls whether the /create-party command is available.
+	// Enabled controls whether party creation commands are available.
 	Enabled bool `json:"enabled"`
 	// SessionTemplateName is the AGS session configuration template name for party creation.
 	SessionTemplateName string `json:"session_template_name"`
-	// VoiceChannelCategory is the Discord category name for party voice channels.
+	// VoiceChannelCategory is the Discord category ID or name for party voice channels.
 	VoiceChannelCategory string `json:"voice_channel_category"`
 }
 

@@ -43,7 +43,7 @@ sequenceDiagram
 | `DISCORD_CLIENT_ID` | Discord OAuth application client ID |
 | `DISCORD_CLIENT_SECRET` | Discord OAuth application client secret |
 | `DISCORD_REDIRECT_URI` | Full callback URL (must match Discord app config) |
-| `DISCORD_STATE_SECRET` | Secret for signing OAuth state tokens |
+| `DISCORD_STATE_SECRET` | Secret for signing OAuth state tokens and encrypting stored AGS refresh tokens |
 
 ### Discord Application Setup
 
@@ -52,7 +52,8 @@ sequenceDiagram
 3. Go to **OAuth2** > **General**
 4. Add your redirect URI to **Redirects**:
    - Local: `http://localhost:8000/discord/link/callback`
-   - Production: `<Service URL>/link/callback`
+   - Production (default `BASE_PATH=/discord`): `<Service URL>/discord/link/callback`
+   - If `BASE_PATH` is customized, use `<Service URL><BASE_PATH>/link/callback`
 
 > **Finding your Service URL**: In AGS Admin Portal, go to **Extend** > **Service Extension** > select your app. The **Service URL** is displayed on the app details page.
 
@@ -69,7 +70,8 @@ The bot responds with an ephemeral message (only visible to the user):
 Once linked, the service automatically:
 1. Syncs Discord roles based on entitlement mappings
 2. Syncs Discord roles based on statistics mappings
-3. Enables other commands that require a linked account
+3. Stores encrypted AGS refresh token in CloudSave for user-scoped actions
+4. Enables other commands that require a linked account
 
 ## Important Notes
 
@@ -77,7 +79,7 @@ Once linked, the service automatically:
 
 > **Warning**: On AGS Shared Cloud environments, the `/link` command **only works when deployed to AGS**. Running locally will result in CORS errors during the OAuth callback because the AGS login page cannot redirect back to localhost.
 >
-> Other commands (`/sync-role`, `/rank`, `/versus`, `/match`) work locally.
+> Other commands (`/sync-role`, `/rank`, `/versus`, `/match`, `/party create|join|leave|kick|invite`) work locally.
 
 ### Local Development (Private Cloud)
 

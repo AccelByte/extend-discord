@@ -117,20 +117,56 @@ func main() {
 			},
 		},
 		{
-			Name:        "create-party",
-			Description: "Create a party and invite other players",
+			Name:        "party",
+			Description: "Party-related commands",
 			Type:        1,
 			Options: []CommandOption{
-				{Name: "member1", Description: "First party member", Type: 6, Required: true},
-				{Name: "member2", Description: "Second party member (optional)", Type: 6},
-				{Name: "member3", Description: "Third party member (optional)", Type: 6},
-				{Name: "member4", Description: "Fourth party member (optional)", Type: 6},
-				{Name: "member5", Description: "Fifth party member (optional)", Type: 6},
-				{Name: "member6", Description: "Sixth party member (optional)", Type: 6},
-				{Name: "member7", Description: "Seventh party member (optional)", Type: 6},
-				{Name: "member8", Description: "Eighth party member (optional)", Type: 6},
-				{Name: "member9", Description: "Ninth party member (optional)", Type: 6},
-				{Name: "member10", Description: "Tenth party member (optional)", Type: 6},
+				{
+					Name:        "create",
+					Description: "Create a party and invite other players",
+					Type:        1, // SUB_COMMAND
+					Options: []CommandOption{
+						{Name: "member1", Description: "First party member", Type: 6, Required: true},
+						{Name: "member2", Description: "Second party member (optional)", Type: 6},
+						{Name: "member3", Description: "Third party member (optional)", Type: 6},
+						{Name: "member4", Description: "Fourth party member (optional)", Type: 6},
+						{Name: "member5", Description: "Fifth party member (optional)", Type: 6},
+						{Name: "member6", Description: "Sixth party member (optional)", Type: 6},
+						{Name: "member7", Description: "Seventh party member (optional)", Type: 6},
+						{Name: "member8", Description: "Eighth party member (optional)", Type: 6},
+						{Name: "member9", Description: "Ninth party member (optional)", Type: 6},
+						{Name: "member10", Description: "Tenth party member (optional)", Type: 6},
+					},
+				},
+				{
+					Name:        "join",
+					Description: "Join a user's current party",
+					Type:        1, // SUB_COMMAND
+					Options: []CommandOption{
+						{Name: "user", Description: "User whose party you want to join", Type: 6, Required: true},
+					},
+				},
+				{
+					Name:        "leave",
+					Description: "Leave your current party",
+					Type:        1, // SUB_COMMAND
+				},
+				{
+					Name:        "kick",
+					Description: "Kick a user from your party (Leader only)",
+					Type:        1, // SUB_COMMAND
+					Options: []CommandOption{
+						{Name: "user", Description: "User to kick from your party", Type: 6, Required: true},
+					},
+				},
+				{
+					Name:        "invite",
+					Description: "Invite a user to your current party (Leader only)",
+					Type:        1, // SUB_COMMAND
+					Options: []CommandOption{
+						{Name: "user", Description: "User to invite to your party", Type: 6, Required: true},
+					},
+				},
 			},
 		},
 	}

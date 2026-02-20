@@ -1,6 +1,6 @@
 # AccelByte Discord Integration
 
-AccelByte Discord Integration is an Extend Service Extension app that integrates Discord with AccelByte Gaming Services (AGS). It enables account linking, role synchronization, leaderboards, and match creation through Discord slash commands.
+AccelByte Discord Integration is an Extend Service Extension app that integrates Discord with AccelByte Gaming Services (AGS). It enables account linking, role synchronization, leaderboards, and session/party creation through Discord slash commands.
 
 ## Getting Started
 
@@ -15,7 +15,8 @@ AccelByte Discord Integration is an Extend Service Extension app that integrates
    - **Client Secret** → `DISCORD_CLIENT_SECRET`
 5. Under **Redirects**, add your callback URL:
    - Local: `http://localhost:8000/discord/link/callback`
-   - Production: `<Service URL>/link/callback` (see note below)
+   - Production (default `BASE_PATH=/discord`): `<Service URL>/discord/link/callback` (see note below)
+   - If you changed `BASE_PATH`, use `<Service URL><BASE_PATH>/link/callback`
 6. Go to **Bot**, click **Add Bot**, then:
    - Click **Reset Token** and copy → `DISCORD_BOT_TOKEN`
    - Enable **Server Members Intent** (required for role sync)
@@ -51,6 +52,7 @@ AccelByte Discord Integration is an Extend Service Extension app that integrates
 | Permission | Read | Create | Update | Delete |
 |------------|:----:|:------:|:------:|:------:|
 | Cloud Save > Game Records | ✓ | ✓ | ✓ | ✓ |
+| Cloud Save > Player Records | ✓ | ✓ | ✓ | ✓ |
 | IAM > Users | ✓ | | ✓ | |
 | Leaderboard > Leaderboard Configuration and Data | ✓ | | | |
 | Leaderboard > User Visibility | ✓ | | ✓ | |
@@ -86,7 +88,7 @@ DISCORD_STATE_SECRET=change-this-to-random-string
 # Admin (optional for local dev)
 ADMIN_AUTH_DISABLED=true
 
-# For production: set STUDIO_ADMIN_ROLE_ID (see admin-panel.md for how to find it)
+# For production: set STUDIO_ADMIN_ROLE_ID (see docs/admin-panel.md for how to find it)
 # STUDIO_ADMIN_ROLE_ID=xxxxxxxx
 ```
 
@@ -135,6 +137,30 @@ curl -X PUT "https://discord.com/api/v10/applications/${DISCORD_CLIENT_ID}/guild
       {"name": "user8", "description": "Player 8", "type": 6},
       {"name": "user9", "description": "Player 9", "type": 6},
       {"name": "user10", "description": "Player 10", "type": 6}
+    ]},
+    {"name": "party", "description": "Party-related commands", "options": [
+      {"name": "create", "description": "Create a party and invite other players", "type": 1, "options": [
+        {"name": "member1", "description": "First party member", "type": 6, "required": true},
+        {"name": "member2", "description": "Second party member", "type": 6},
+        {"name": "member3", "description": "Third party member", "type": 6},
+        {"name": "member4", "description": "Fourth party member", "type": 6},
+        {"name": "member5", "description": "Fifth party member", "type": 6},
+        {"name": "member6", "description": "Sixth party member", "type": 6},
+        {"name": "member7", "description": "Seventh party member", "type": 6},
+        {"name": "member8", "description": "Eighth party member", "type": 6},
+        {"name": "member9", "description": "Ninth party member", "type": 6},
+        {"name": "member10", "description": "Tenth party member", "type": 6}
+      ]},
+      {"name": "join", "description": "Join a user's current party", "type": 1, "options": [
+        {"name": "user", "description": "User whose party you want to join", "type": 6, "required": true}
+      ]},
+      {"name": "leave", "description": "Leave your current party", "type": 1},
+      {"name": "kick", "description": "Kick a user from your party (Leader only)", "type": 1, "options": [
+        {"name": "user", "description": "User to kick from your party", "type": 6, "required": true}
+      ]},
+      {"name": "invite", "description": "Invite a user to your current party (Leader only)", "type": 1, "options": [
+        {"name": "user", "description": "User to invite to your party", "type": 6, "required": true}
+      ]}
     ]}
   ]'
 ```
@@ -159,32 +185,34 @@ Then in Discord Developer Portal:
 3. Complete the OAuth flow
 4. Run `/sync-role` to test role synchronization
 
-> **Note for AGS Shared Cloud**: The `/link` command requires the service to be deployed to AGS. Running locally will result in CORS errors during the OAuth callback. Other commands like `/sync-role`, `/rank`, `/versus`, and `/match` work locally.
+> **Note for AGS Shared Cloud**: The `/link` command requires the service to be deployed to AGS. Running locally will result in CORS errors during the OAuth callback. Other commands like `/sync-role`, `/rank`, `/versus`, `/match`, and `/party create|join|leave|kick|invite` work locally.
 
 > **Finding your Service URL**: In AGS Admin Portal, go to **Extend** > **Service Extension** > select your app. The **Service URL** is displayed on the app details page.
 
 ## Next Steps
 
-- Configure role mappings in the [Admin Panel](./admin-panel.md)
-- Set up [deployment to AGS](./deployment.md)
-- Review [all configuration options](./configuration.md)
+- Configure role mappings in the [Admin Panel](./docs/admin-panel.md)
+- Set up [deployment to AGS](./docs/deployment.md)
+- Review [all configuration options](./docs/configuration.md)
 
 ## Documentation
 
 | Document | Description |
 |----------|-------------|
-| [Architecture](./architecture.md) | System design and component overview |
-| [Configuration](./configuration.md) | All environment variables and CloudSave config |
-| [Development](./development.md) | Local development workflow |
-| [Deployment](./deployment.md) | Deploying to AGS |
-| [Admin Panel](./admin-panel.md) | Admin panel features |
+| [Architecture](./docs/architecture.md) | System design and component overview |
+| [Configuration](./docs/configuration.md) | All environment variables and CloudSave config |
+| [Development](./docs/development.md) | Local development workflow |
+| [Deployment](./docs/deployment.md) | Deploying to AGS |
+| [Admin Panel](./docs/admin-panel.md) | Admin panel features |
 
 ## Commands Reference
 
 | Command | Description |
 |---------|-------------|
-| [/link](./commands/link.md) | Link Discord account to AGS account |
-| [/sync-role](./commands/sync-role.md) | Sync Discord roles based on AGS data |
-| [/rank](./commands/rank.md) | Display leaderboard ranking |
-| [/versus](./commands/versus.md) | Challenge another user to 1v1 |
-| [/match](./commands/match.md) | Admin-only multi-user match creation |
+| [/link](./docs/commands/link.md) | Link Discord account to AGS account |
+| [/sync-role](./docs/commands/sync-role.md) | Sync Discord roles based on AGS data |
+| [/rank](./docs/commands/rank.md) | Display leaderboard ranking |
+| [/versus](./docs/commands/versus.md) | Challenge another user to 1v1 |
+| [/match](./docs/commands/match.md) | Admin-only multi-user match creation |
+| [/party create](./docs/commands/create-party.md) | Create an AGS party and invite users from Discord |
+| [/party join, /party leave, /party kick, /party invite](./docs/commands/party-join-leave-kick.md) | Join, leave, invite, and manage party members (leader-only kick/invite) |

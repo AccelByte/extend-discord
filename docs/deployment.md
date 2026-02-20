@@ -38,6 +38,7 @@ Ensure your OAuth client has the required permissions.
 | Permission | Read | Create | Update | Delete |
 |------------|:----:|:------:|:------:|:------:|
 | Cloud Save > Game Records | ✓ | ✓ | ✓ | ✓ |
+| Cloud Save > Player Records | ✓ | ✓ | ✓ | ✓ |
 | IAM > Users | ✓ | | ✓ | |
 | Leaderboard > Leaderboard Configuration and Data | ✓ | | | |
 | Leaderboard > User Visibility | ✓ | | ✓ | |
@@ -59,7 +60,7 @@ In the AGS Admin Portal, go to your app's **Environment Configuration** section.
 | `DISCORD_PUBLIC_KEY` | Discord app public key |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
 | `DISCORD_CLIENT_SECRET` | Discord OAuth secret |
-| `DISCORD_STATE_SECRET` | Random secret string |
+| `DISCORD_STATE_SECRET` | Random secret string (also used to encrypt stored AGS refresh tokens) |
 
 ### Required Variables
 
@@ -69,7 +70,7 @@ In the AGS Admin Portal, go to your app's **Environment Configuration** section.
 | `AB_NAMESPACE` | Your game namespace |
 | `DISCORD_GUILD_ID` | Your Discord server ID |
 | `DISCORD_CLIENT_ID` | Discord OAuth client ID |
-| `DISCORD_REDIRECT_URI` | `<Service URL>/link/callback` |
+| `DISCORD_REDIRECT_URI` | `<Service URL><BASE_PATH>/link/callback` |
 | `BASE_PATH` | `/discord` (or your preferred path) |
 | `STUDIO_ADMIN_ROLE_ID` | AGS role ID for admin access (see below) |
 
@@ -117,6 +118,7 @@ Register your slash commands with the Discord API. You can use the Discord Devel
 | `/rank` | CHAT_INPUT | Subcommands: `me`, `user` |
 | `/versus` | CHAT_INPUT | Option: `opponent` (USER type) |
 | `/match` | CHAT_INPUT | Options: `user1`-`user10` (USER type) |
+| `/party` | CHAT_INPUT | Subcommands: `create`, `join`, `leave`, `kick`, `invite` |
 
 ### Example: Register commands via curl
 
@@ -128,6 +130,13 @@ curl -X PUT \
   -d '[
     {"name": "link", "description": "Link your Discord account to your game account"},
     {"name": "sync-role", "description": "Sync your Discord roles with your game data"},
+    {"name": "party", "description": "Party-related commands", "options": [
+      {"name": "create", "description": "Create a party and invite other players", "type": 1},
+      {"name": "join", "description": "Join a user's current party", "type": 1},
+      {"name": "leave", "description": "Leave your current party", "type": 1},
+      {"name": "kick", "description": "Kick a user from your party (Leader only)", "type": 1},
+      {"name": "invite", "description": "Invite a user to your current party (Leader only)", "type": 1}
+    ]},
     ...
   ]'
 ```
@@ -139,7 +148,7 @@ curl -X PUT \
 3. Go to **General Information**
 4. Set **Interactions Endpoint URL** to:
    ```
-   <Service URL>/interactions
+   <Service URL><BASE_PATH>/interactions
    ```
 5. Discord will verify the endpoint before saving
 
@@ -148,18 +157,19 @@ curl -X PUT \
 1. In Discord Developer Portal, go to **OAuth2** > **General**
 2. Update **Redirects** to include your production URL:
    ```
-   <Service URL>/link/callback
+   <Service URL><BASE_PATH>/link/callback
    ```
 3. Update `DISCORD_REDIRECT_URI` in AGS to match exactly
 
 ## Step 9: Configure Role Mappings
 
-1. Access the admin panel at `<Service URL>/admin/`
+1. Access the admin panel at `<Service URL><BASE_PATH>/admin/`
 2. Log in with an account that has the `STUDIO_ADMIN_ROLE_ID` role
 3. Configure:
    - Role mappings (entitlement and statistics based)
    - Rank command settings
    - Match session templates
+   - Party configuration (`/party create`, `/party join`, `/party leave`, `/party kick`, `/party invite`)
 
 ## Verification
 
@@ -167,7 +177,8 @@ curl -X PUT \
 2. Complete the OAuth flow
 3. Verify account linking in AGS
 4. Test `/sync-role` to verify role assignment
-5. Check admin panel access
+5. Test `/party` flows (`create`, `join`, `leave`, `kick`, `invite`) including consent re-trigger when refresh token is missing
+6. Check admin panel access
 
 ## Troubleshooting
 
@@ -180,6 +191,11 @@ curl -X PUT \
 - Verify `DISCORD_REDIRECT_URI` matches exactly what's configured in Discord Developer Portal
 - For AGS Shared Cloud, the `/link` command only works when deployed (not localhost)
 - Check `DISCORD_CLIENT_ID` and `DISCORD_CLIENT_SECRET` are correct
+
+### Command shows "Unknown command"
+- Re-register slash commands after deployment, including `/party create|join|leave|kick|invite`
+- Verify command is registered to the same guild (`DISCORD_GUILD_ID`) where you test it
+- If using global commands, wait for Discord propagation before testing
 
 ### Roles not syncing
 - Ensure the bot has the "Manage Roles" permission

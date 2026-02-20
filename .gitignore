@@ -244,3 +244,5 @@ extend-discord
 web/node_modules/
 pkg/web/dist/
 !pkg/web/dist/.gitkeep
+
+.gocache/

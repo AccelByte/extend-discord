@@ -27,6 +27,7 @@ flowchart LR
 | Discord Handler | `pkg/discord/` | Handles Discord interactions, slash commands, and OAuth |
 | Admin Handler | `pkg/admin/` | Admin panel API and authentication |
 | Role Sync | `pkg/rolesync/` | Synchronizes Discord roles with AGS data |
+| User Token Vault | `pkg/usertoken/` | Stores encrypted AGS refresh tokens and refreshes user-scoped access tokens |
 | Task Scheduler | `pkg/taskscheduler/` | Handles scheduled tasks from AGS Extend Task Scheduler (routes by task name) |
 | Leaderboard | `pkg/leaderboard/` | Posts leaderboard rankings to Discord channels |
 | Config Manager | `pkg/config/` | CloudSave-based configuration management |
@@ -114,6 +115,34 @@ sequenceDiagram
     Service->>AGS: Create game session
     Service->>Discord: Public confirmation
     Service->>Discord: DM players with launch button
+```
+
+### Party Invite Accept (User Token Flow)
+
+```mermaid
+sequenceDiagram
+    participant Invitee
+    participant Discord
+    participant Service
+    participant CloudSave
+    participant AGS
+
+    Invitee->>Discord: Click "Accept" in DM
+    Discord->>Service: Component interaction
+    Service->>CloudSave: Load encrypted AGS refresh token
+
+    alt Refresh token exists and valid
+        Service->>AGS: Refresh token grant
+        AGS->>Service: User access token
+    else Missing/invalid refresh token
+        Service->>Discord: "Authorize and Join" link button
+        Invitee->>Discord: Authorize
+        Discord->>Service: OAuth callback
+        Service->>CloudSave: Save encrypted refresh token
+    end
+
+    Service->>AGS: Join party by code as user
+    Service->>Discord: Update invite message + voice handling
 ```
 
 ### Task Scheduler (Scheduled Leaderboard Post)

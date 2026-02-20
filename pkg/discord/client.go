@@ -310,6 +310,37 @@ func (c *RoleClient) MoveUserToVoiceChannel(ctx context.Context, guildID, userID
 	return nil
 }
 
+// DisconnectUserFromVoice disconnects a guild member from voice.
+func (c *RoleClient) DisconnectUserFromVoice(ctx context.Context, guildID, userID string) error {
+	url := fmt.Sprintf("%s/guilds/%s/members/%s", c.baseURL, guildID, userID)
+
+	body := map[string]interface{}{"channel_id": nil}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("disconnect user from voice failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	return nil
+}
+
 // embedMessage is the request body for sending a message with embeds.
 type embedMessage struct {
 	Content string  `json:"content,omitempty"`

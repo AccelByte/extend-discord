@@ -13,6 +13,7 @@ import (
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/discord"
 	"extend-discord/pkg/leaderboard"
+	"extend-discord/pkg/partycache"
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/service"
 	"extend-discord/pkg/taskscheduler"
@@ -309,6 +310,12 @@ func main() {
 
 		// Initialize party command handler
 		discordHandler.SetPartyService(configManager.GetPartyConfig)
+		cacheStore, cacheErr := partycache.NewCloudSavePartyCache(&adminGameRecordService, namespace)
+		if cacheErr != nil {
+			logger.Error("failed to initialize party cache", "error", cacheErr)
+			os.Exit(1)
+		}
+		discordHandler.SetPartyCache(cacheStore)
 		logger.Info("Discord create-party command handler initialized")
 
 		// Set game launch config getter
