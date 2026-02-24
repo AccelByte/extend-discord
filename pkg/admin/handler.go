@@ -7,6 +7,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -657,6 +658,69 @@ func (h *Handler) HandlePartyConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// HandleClanConfig handles /discord/admin/api/clan endpoints.
+func (h *Handler) HandleClanConfig(w http.ResponseWriter, r *http.Request) {
+	user := h.requireAuth(w, r)
+	if user == nil {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.handleGetClanConfig(w)
+
+	case http.MethodPut:
+		h.handleUpdateClanConfig(w, r)
+
+	default:
+		h.sendError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+	}
+}
+
+func (h *Handler) handleGetClanConfig(w http.ResponseWriter) {
+	cfg := h.configManager.GetClanConfig()
+	if cfg == nil {
+		cfg = &config.ClanCloudSaveConfig{
+			MaxDiscordSyncedClans: 50,
+		}
+	}
+
+	h.sendJSON(w, http.StatusOK, ClanConfigResponse{
+		MaxDiscordSyncedClans:      cfg.MaxDiscordSyncedClans,
+		AdminNotificationChannelID: cfg.AdminNotificationChannelID,
+	})
+}
+
+func (h *Handler) handleUpdateClanConfig(w http.ResponseWriter, r *http.Request) {
+	var req UpdateClanConfigRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid_json", "Invalid JSON body")
+		return
+	}
+
+	if err := validateClanConfigRequest(req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid_clan_config", err.Error())
+		return
+	}
+
+	adminChannelID := normalizeAdminChannelID(req.AdminNotificationChannelID)
+	cfg := &config.ClanCloudSaveConfig{
+		MaxDiscordSyncedClans:      req.MaxDiscordSyncedClans,
+		AdminNotificationChannelID: adminChannelID,
+	}
+
+	if err := h.configManager.UpdateClanConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update clan config", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save clan config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, ClanConfigResponse{
+		MaxDiscordSyncedClans:      cfg.MaxDiscordSyncedClans,
+		AdminNotificationChannelID: cfg.AdminNotificationChannelID,
+	})
+}
+
 func (h *Handler) handleGetPartyConfig(w http.ResponseWriter) {
 	cfg := h.configManager.GetPartyConfig()
 	response := PartyConfigResponse{}
@@ -707,6 +771,35 @@ func validatePartyConfigRequest(req UpdatePartyConfigRequest) error {
 		return errors.New("voiceChannelCategory is required")
 	}
 	return nil
+}
+
+func validateClanConfigRequest(req UpdateClanConfigRequest) error {
+	const discordRoleHardLimit = 250
+
+	if req.MaxDiscordSyncedClans <= 0 {
+		return errors.New("maxDiscordSyncedClans must be greater than 0")
+	}
+	if req.MaxDiscordSyncedClans > discordRoleHardLimit {
+		return fmt.Errorf("maxDiscordSyncedClans must be less than or equal to %d", discordRoleHardLimit)
+	}
+
+	channelID := normalizeAdminChannelID(req.AdminNotificationChannelID)
+	if channelID != "" {
+		for _, r := range channelID {
+			if r < '0' || r > '9' {
+				return errors.New("adminNotificationChannelId must be a Discord channel ID")
+			}
+		}
+	}
+	return nil
+}
+
+func normalizeAdminChannelID(raw string) string {
+	value := strings.TrimSpace(raw)
+	if strings.HasPrefix(value, "<#") && strings.HasSuffix(value, ">") && len(value) > 3 {
+		value = value[2 : len(value)-1]
+	}
+	return strings.TrimSpace(value)
 }
 
 // HandleGameLaunchConfig handles /discord/admin/api/game-launch endpoints.

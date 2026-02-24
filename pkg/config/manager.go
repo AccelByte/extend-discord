@@ -26,6 +26,7 @@ type Manager struct {
 	matchConfig        *MatchCloudSaveConfig
 	gameLaunchConfig   *GameLaunchCloudSaveConfig
 	partyConfig        *PartyCloudSaveConfig
+	clanConfig         *ClanCloudSaveConfig
 	namespace          string
 	guildID            string
 	logger             *slog.Logger
@@ -108,6 +109,7 @@ func (m *Manager) LoadInitial(ctx context.Context) error {
 	m.matchConfig = cloudConfig.Match
 	m.gameLaunchConfig = cloudConfig.GameLaunch
 	m.partyConfig = cloudConfig.Party
+	m.clanConfig = cloudConfig.Clan
 	m.mu.Unlock()
 
 	m.logger.Info("config loaded from CloudSave",
@@ -119,6 +121,7 @@ func (m *Manager) LoadInitial(ctx context.Context) error {
 		"has_match_config", cloudConfig.Match != nil,
 		"has_game_launch_config", cloudConfig.GameLaunch != nil,
 		"has_party_config", cloudConfig.Party != nil,
+		"has_clan_config", cloudConfig.Clan != nil,
 		"version", cloudConfig.Version)
 
 	return nil
@@ -182,6 +185,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	m.matchConfig = cloudConfig.Match
 	m.gameLaunchConfig = cloudConfig.GameLaunch
 	m.partyConfig = cloudConfig.Party
+	m.clanConfig = cloudConfig.Clan
 	m.mu.Unlock()
 
 	m.logger.Debug("config refreshed from CloudSave",
@@ -193,6 +197,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		"has_match_config", cloudConfig.Match != nil,
 		"has_game_launch_config", cloudConfig.GameLaunch != nil,
 		"has_party_config", cloudConfig.Party != nil,
+		"has_clan_config", cloudConfig.Clan != nil,
 		"version", cloudConfig.Version)
 
 	return nil
@@ -260,6 +265,7 @@ func (m *Manager) UpdateRankConfig(ctx context.Context, cfg *RankCloudSaveConfig
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	if err := m.cloudSaveClient.SaveConfig(ctx, cloudConfig); err != nil {
@@ -335,6 +341,7 @@ func (m *Manager) UpdateRoleMappings(ctx context.Context, mappings []rolesync.En
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave
@@ -395,6 +402,7 @@ func (m *Manager) UpdateDiscordRoles(ctx context.Context, roles map[string]strin
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave
@@ -448,6 +456,7 @@ func (m *Manager) UpdateLeaderboardPostConfig(ctx context.Context, cfg *Leaderbo
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave
@@ -503,6 +512,7 @@ func (m *Manager) UpdateMatchConfig(ctx context.Context, cfg *MatchCloudSaveConf
 		cloudConfig.LeaderboardPost = existingCloudConfig.LeaderboardPost
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave
@@ -558,6 +568,7 @@ func (m *Manager) UpdateGameLaunchConfig(ctx context.Context, cfg *GameLaunchClo
 		cloudConfig.LeaderboardPost = existingCloudConfig.LeaderboardPost
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave
@@ -609,6 +620,7 @@ func (m *Manager) UpdatePartyConfig(ctx context.Context, cfg *PartyCloudSaveConf
 		cloudConfig.LeaderboardPost = existingCloudConfig.LeaderboardPost
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	if err := m.cloudSaveClient.SaveConfig(ctx, cloudConfig); err != nil {
@@ -623,6 +635,65 @@ func (m *Manager) UpdatePartyConfig(ctx context.Context, cfg *PartyCloudSaveConf
 		"session_template_name", cfg.SessionTemplateName,
 		"voice_channel_category", cfg.VoiceChannelCategory,
 		"enabled", cfg.Enabled)
+	return nil
+}
+
+func (m *Manager) GetClanConfig() *ClanCloudSaveConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.clanConfig == nil {
+		return &ClanCloudSaveConfig{
+			MaxDiscordSyncedClans: 50,
+		}
+	}
+
+	return &ClanCloudSaveConfig{
+		MaxDiscordSyncedClans:      m.clanConfig.MaxDiscordSyncedClans,
+		AdminNotificationChannelID: m.clanConfig.AdminNotificationChannelID,
+	}
+}
+
+func (m *Manager) UpdateClanConfig(ctx context.Context, cfg *ClanCloudSaveConfig) error {
+	existingCloudConfig, err := m.cloudSaveClient.GetConfig(ctx)
+	if err != nil && !errors.Is(err, ErrConfigNotFound) {
+		return fmt.Errorf("failed to get existing config: %w", err)
+	}
+
+	cloudConfig := &CloudSaveConfig{
+		Version:   ConfigVersion,
+		UpdatedAt: time.Now().UTC(),
+		Clan:      cfg,
+		RoleSync: RoleSyncCloudSaveConfig{
+			Mappings: []rolesync.EntitlementRoleMapping{},
+		},
+		Meta: &RecordMeta{
+			SetBy: SetByServer,
+		},
+	}
+
+	if existingCloudConfig != nil {
+		cloudConfig.RoleSync.Mappings = existingCloudConfig.RoleSync.Mappings
+		cloudConfig.RoleSync.DiscordRoles = existingCloudConfig.RoleSync.DiscordRoles
+		cloudConfig.RoleSync.StatisticsMappings = existingCloudConfig.RoleSync.StatisticsMappings
+		cloudConfig.Rank = existingCloudConfig.Rank
+		cloudConfig.LeaderboardPost = existingCloudConfig.LeaderboardPost
+		cloudConfig.Match = existingCloudConfig.Match
+		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
+		cloudConfig.Party = existingCloudConfig.Party
+	}
+
+	if err = m.cloudSaveClient.SaveConfig(ctx, cloudConfig); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
+	}
+
+	m.mu.Lock()
+	m.clanConfig = cfg
+	m.mu.Unlock()
+
+	m.logger.Info("clan config updated",
+		"max_discord_synced_clans", cfg.MaxDiscordSyncedClans,
+		"has_admin_notification_channel", cfg.AdminNotificationChannelID != "")
 	return nil
 }
 
@@ -679,6 +750,7 @@ func (m *Manager) UpdateStatisticsMappings(ctx context.Context, mappings []roles
 		cloudConfig.Match = existingCloudConfig.Match
 		cloudConfig.GameLaunch = existingCloudConfig.GameLaunch
 		cloudConfig.Party = existingCloudConfig.Party
+		cloudConfig.Clan = existingCloudConfig.Clan
 	}
 
 	// Save to CloudSave

@@ -11,6 +11,7 @@ import LeaderboardPostConfig from './pages/LeaderboardPostConfig';
 import RankConfig from './pages/RankConfig';
 import MatchConfig from './pages/MatchConfig';
 import PartyConfig from './pages/PartyConfig';
+import ClanConfig from './pages/ClanConfig';
 import { getBasePath } from '../lib/basePath';
 
 const queryClient = new QueryClient({
@@ -36,6 +37,7 @@ function App() {
               <Route path="/config/rank" element={<RankConfig />} />
               <Route path="/config/match" element={<MatchConfig />} />
               <Route path="/config/party" element={<PartyConfig />} />
+              <Route path="/config/clan" element={<ClanConfig />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </AppShell>

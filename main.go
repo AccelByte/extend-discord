@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"extend-discord/pkg/admin"
 	"extend-discord/pkg/ags"
+	"extend-discord/pkg/clan"
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/discord"
 	"extend-discord/pkg/leaderboard"
@@ -298,6 +299,32 @@ func main() {
 		discordHandler.SetUserTokenProvider(userTokenProvider)
 		logger.Info("User token provider initialized")
 
+		groupClient := ags.NewGroupClient(tokenRepo, configRepo)
+		clanStore, clanStoreErr := clan.NewCloudSaveStore(&adminGameRecordService, namespace)
+		if clanStoreErr != nil {
+			logger.Error("failed to initialize clan cloudsave store", "error", clanStoreErr)
+			os.Exit(1)
+		}
+		clanCache := clan.NewWhitelistCache(clanStore)
+		if err = clanCache.Load(ctx); err != nil {
+			logger.Error("failed to load clan whitelist cache", "error", err)
+			os.Exit(1)
+		}
+		clanService := clan.NewService(
+			clanStore,
+			clanCache,
+			groupClient,
+			iamClient,
+			roleClient,
+			&clanDiscordMessenger{client: roleClient},
+			configManager.GetClanConfig,
+			guildID,
+			logger,
+		)
+		clanService.StartCacheRefreshLoop(ctx, 5*time.Minute)
+		discordHandler.SetClanService(clanService)
+		logger.Info("Discord clan sync handler initialized")
+
 		// Initialize leaderboard and statistics clients for /rank command
 		leaderboardClient := ags.NewLeaderboardClient(tokenRepo, configRepo)
 		statisticsClient := ags.NewStatisticsClient(tokenRepo, configRepo)
@@ -446,6 +473,18 @@ func main() {
 	logger.Info("signal received")
 }
 
+type clanDiscordMessenger struct {
+	client *discord.RoleClient
+}
+
+func (m *clanDiscordMessenger) CreateDMChannel(ctx context.Context, userID string) (string, error) {
+	return m.client.CreateDMChannel(ctx, userID)
+}
+
+func (m *clanDiscordMessenger) SendMessage(ctx context.Context, channelID string, content string) error {
+	return m.client.SendMessage(ctx, channelID, content, nil)
+}
+
 func newGRPCGatewayHTTPServer(
 	addr string, handler http.Handler, logger *slog.Logger, swaggerDir string,
 	discordHandler *discord.Handler,
@@ -589,6 +628,11 @@ func newGRPCGatewayHTTPServer(
 		adminPartyPath := fmt.Sprintf("%s/admin/api/party", basePath)
 		mux.HandleFunc(adminPartyPath, adminHandler.HandlePartyConfig)
 		logger.Info("registered admin party config endpoint", "path", adminPartyPath)
+
+		// Clan config endpoint
+		adminClanPath := fmt.Sprintf("%s/admin/api/clan", basePath)
+		mux.HandleFunc(adminClanPath, adminHandler.HandleClanConfig)
+		logger.Info("registered admin clan config endpoint", "path", adminClanPath)
 
 		// Game launch config endpoint
 		adminGameLaunchPath := fmt.Sprintf("%s/admin/api/game-launch", basePath)

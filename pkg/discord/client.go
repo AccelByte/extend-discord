@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 const defaultDiscordAPIBase = "https://discord.com/api/v10"
@@ -127,6 +128,68 @@ func (c *RoleClient) GetGuildRoles(ctx context.Context, guildID string) ([]Role,
 	}
 
 	return roles, nil
+}
+
+// CreateGuildRole creates a role in a guild and returns the new role ID.
+func (c *RoleClient) CreateGuildRole(ctx context.Context, guildID, roleName string) (string, error) {
+	url := fmt.Sprintf("%s/guilds/%s/roles", c.baseURL, guildID)
+
+	payload, err := json.Marshal(map[string]string{
+		"name": roleName,
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal create role payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("discord create guild role failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	var role Role
+	if err = json.NewDecoder(resp.Body).Decode(&role); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(role.ID) == "" {
+		return "", fmt.Errorf("discord create guild role returned empty role ID")
+	}
+	return role.ID, nil
+}
+
+// DeleteGuildRole deletes a role in a guild.
+func (c *RoleClient) DeleteGuildRole(ctx context.Context, guildID, roleID string) error {
+	url := fmt.Sprintf("%s/guilds/%s/roles/%s", c.baseURL, guildID, roleID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("discord delete guild role failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	return nil
 }
 
 // CreateDMChannel opens a DM channel with a Discord user.

@@ -25,6 +25,7 @@ type CloudSaveConfig struct {
 	Match           *MatchCloudSaveConfig      `json:"match,omitempty"`
 	GameLaunch      *GameLaunchCloudSaveConfig `json:"gameLaunch,omitempty"`
 	Party           *PartyCloudSaveConfig      `json:"party,omitempty"`
+	Clan            *ClanCloudSaveConfig       `json:"clan,omitempty"`
 	Meta            *RecordMeta                `json:"__META,omitempty"`
 }
 
@@ -79,6 +80,14 @@ type PartyCloudSaveConfig struct {
 	SessionTemplateName string `json:"session_template_name"`
 	// VoiceChannelCategory is the Discord category ID or name for party voice channels.
 	VoiceChannelCategory string `json:"voice_channel_category"`
+}
+
+// ClanCloudSaveConfig contains configuration for clan Discord sync budgeting and notifications.
+type ClanCloudSaveConfig struct {
+	// MaxDiscordSyncedClans is the max number of clans that can have active Discord role sync.
+	MaxDiscordSyncedClans int `json:"max_discord_synced_clans"`
+	// AdminNotificationChannelID is where pending sync requests are posted.
+	AdminNotificationChannelID string `json:"admin_notification_channel_id,omitempty"`
 }
 
 // GameLaunchCloudSaveConfig contains configuration for the Launch Game button.

@@ -153,6 +153,18 @@ type UpdatePartyConfigRequest struct {
 	VoiceChannelCategory string `json:"voiceChannelCategory"`
 }
 
+// ClanConfigResponse is the response for GET /clan.
+type ClanConfigResponse struct {
+	MaxDiscordSyncedClans      int    `json:"maxDiscordSyncedClans"`
+	AdminNotificationChannelID string `json:"adminNotificationChannelId"`
+}
+
+// UpdateClanConfigRequest is the request for PUT /clan.
+type UpdateClanConfigRequest struct {
+	MaxDiscordSyncedClans      int    `json:"maxDiscordSyncedClans"`
+	AdminNotificationChannelID string `json:"adminNotificationChannelId"`
+}
+
 // GameLaunchConfigResponse is the response for GET /game-launch.
 type GameLaunchConfigResponse struct {
 	LaunchCommands map[string]string `json:"launchCommands"`

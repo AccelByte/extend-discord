@@ -315,6 +315,38 @@ export async function updatePartyConfig(config: PartyConfig): Promise<PartyConfi
   return response.json();
 }
 
+// Clan config types
+export interface ClanConfig {
+  maxDiscordSyncedClans: number;
+  adminNotificationChannelId: string;
+}
+
+export async function getClanConfig(): Promise<ClanConfig> {
+  const response = await fetch(`${getApiBaseUrl()}/clan`, {
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error('Failed to fetch clan config');
+  }
+  return response.json();
+}
+
+export async function updateClanConfig(config: ClanConfig): Promise<ClanConfig> {
+  const response = await fetch(`${getApiBaseUrl()}/clan`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(config),
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.message || 'Failed to update clan config');
+  }
+  return response.json();
+}
+
 // Game Launch config types
 export interface GameLaunchConfig {
   launchCommands: Record<string, string>;
