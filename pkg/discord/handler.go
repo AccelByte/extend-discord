@@ -5,7 +5,6 @@
 package discord
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,14 +15,12 @@ import (
 	"net/url"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"extend-discord/pkg/ags"
-	"extend-discord/pkg/clan"
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/usertoken"
@@ -51,10 +48,7 @@ type Handler struct {
 	partySessionOps        PartySessionOps
 	partyUserResolver      func(ctx context.Context, discordUserID string) (string, error)
 	partyCache             PartyCache
-	partyVoiceMu           sync.RWMutex
-	partyVoiceChannels     map[string]string // partyID -> voiceChannelID
 	launchRedirectBaseURL  string
-	clanService            ClanService
 }
 
 // UserAccessTokenProvider returns user-scoped AGS access tokens.
@@ -76,17 +70,6 @@ type PartySessionOps interface {
 type PartyCache interface {
 	SetPartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) error
 	GetPartyVoiceChannelID(ctx context.Context, partyID string) (string, error)
-}
-
-type ClanService interface {
-	CreateClan(ctx context.Context, requesterABUserID, accessToken, clanName string) (*clan.CreateResult, error)
-	InviteMember(ctx context.Context, inviterABUserID, inviterAccessToken, inviteeABUserID string) (*clan.InviteResult, error)
-	AcceptInvite(ctx context.Context, userABUserID, userDiscordID, userAccessToken string) (*clan.AcceptInviteResult, error)
-	DeclineInvite(ctx context.Context, userABUserID, userAccessToken string) error
-	RequestSync(ctx context.Context, requesterABUserID, requesterDiscordUserID, requesterAccessToken string) (*clan.RequestResult, error)
-	ApproveSync(ctx context.Context, clanNameOrID string) (*clan.ApproveResult, error)
-	RejectSync(ctx context.Context, clanNameOrID, reason string) error
-	RevokeSync(ctx context.Context, clanNameOrID string) (*clan.RevokeResult, error)
 }
 
 // NewHandler creates a new Discord interaction handler.
@@ -163,10 +146,6 @@ func (h *Handler) SetPartySessionOps(ops PartySessionOps) {
 // SetPartyCache sets CloudSave-backed party metadata cache.
 func (h *Handler) SetPartyCache(cache PartyCache) {
 	h.partyCache = cache
-}
-
-func (h *Handler) SetClanService(service ClanService) {
-	h.clanService = service
 }
 
 // ServeHTTP implements http.Handler.
@@ -273,8 +252,6 @@ func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseW
 		h.handleMatchCommand(ctx, w, interaction)
 	case "party":
 		h.handlePartyCommand(ctx, w, interaction)
-	case "clan":
-		h.handleClanCommand(ctx, w, interaction)
 	case "create-party", "create_party", "createparty":
 		// Backward compatibility while slash command registration migrates to /party create.
 		h.handleCreatePartyCommand(ctx, w, interaction)
@@ -282,497 +259,6 @@ func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseW
 		h.logger.Warn("unknown command", "command", commandName)
 		h.sendTextResponse(w, "Unknown command")
 	}
-}
-
-func (h *Handler) handleClanCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.clanService == nil || h.iamClient == nil {
-		h.sendEphemeralResponse(w, "Clan Discord sync is not configured. Please contact an administrator.")
-		return
-	}
-	if interaction == nil || interaction.Data == nil || len(interaction.Data.Options) == 0 {
-		h.sendEphemeralResponse(w, "Invalid subcommand. Use /clan create|invite|accept|decline|request-discord-sync|approve-sync|reject-sync|revoke-sync.")
-		return
-	}
-
-	subcommand := interaction.Data.Options[0]
-	if subcommand.Type != discordOptionTypeSubcommand {
-		h.sendEphemeralResponse(w, "Invalid subcommand. Use /clan create|invite|accept|decline|request-discord-sync|approve-sync|reject-sync|revoke-sync.")
-		return
-	}
-
-	switch subcommand.Name {
-	case "create":
-		h.handleClanCreateCommand(ctx, w, interaction)
-	case "invite":
-		h.handleClanInviteCommand(ctx, w, interaction)
-	case "accept":
-		h.handleClanAcceptCommand(ctx, w, interaction)
-	case "decline":
-		h.handleClanDeclineCommand(ctx, w, interaction)
-	case "request-discord-sync":
-		h.handleClanRequestSyncCommand(ctx, w, interaction)
-	case "approve-sync":
-		h.handleClanApproveSyncCommand(ctx, w, interaction)
-	case "reject-sync":
-		h.handleClanRejectSyncCommand(ctx, w, interaction)
-	case "revoke-sync":
-		h.handleClanRevokeSyncCommand(ctx, w, interaction)
-	default:
-		h.sendEphemeralResponse(w, "Invalid subcommand. Use /clan create|invite|accept|decline|request-discord-sync|approve-sync|reject-sync|revoke-sync.")
-	}
-}
-
-func (h *Handler) handleClanCreateCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "Clan feature is not configured. Please contact an administrator.")
-		return
-	}
-
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.sendEphemeralResponse(w, "Link your account first with `/link`.")
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, discordUserID, "Authorization required to create a clan. Please authorize and run /clan create again.")
-			return
-		}
-		h.logger.Error("failed to get user access token for clan create", "error", err, "discord_user_id", discordUserID)
-		h.sendEphemeralResponse(w, "Failed to create clan. Please try again.")
-		return
-	}
-
-	clanName := optionString(clanSubcommandOptions(interaction, "create"), "name")
-	if clanName == "" {
-		h.sendEphemeralResponse(w, "Please provide a clan name.")
-		return
-	}
-
-	result, err := h.clanService.CreateClan(ctx, *user.UserID, accessToken, clanName)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrAlreadyInClan):
-			h.sendEphemeralResponse(w, "You are already in a clan. Leave first.")
-		case errors.Is(err, clan.ErrClanNameTaken):
-			h.sendEphemeralResponse(w, "That clan name is already taken.")
-		default:
-			h.logger.Error("failed to create clan", "error", err, "discord_user_id", discordUserID, "clan_name", clanName)
-			h.sendEphemeralResponse(w, "Failed to create clan. Please try again.")
-		}
-		return
-	}
-
-	displayName := clanName
-	if result != nil && strings.TrimSpace(result.GroupName) != "" {
-		displayName = strings.TrimSpace(result.GroupName)
-	}
-	h.sendEphemeralResponse(w, fmt.Sprintf(
-		"Clan **%s** created. Want a Discord role for your clan? Use `/clan request-discord-sync`.",
-		displayName,
-	))
-}
-
-func (h *Handler) handleClanInviteCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.userTokenProvider == nil || h.discordClient == nil {
-		h.sendEphemeralResponse(w, "Clan feature is not configured. Please contact an administrator.")
-		return
-	}
-
-	inviterDiscordID := extractDiscordUserID(interaction)
-	if inviterDiscordID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-
-	targetDiscordID, ok := clanTargetDiscordUserID(interaction, "invite")
-	if !ok {
-		h.sendEphemeralResponse(w, "Please mention a user to invite.")
-		return
-	}
-	if inviterDiscordID == targetDiscordID {
-		h.sendEphemeralResponse(w, "You cannot invite yourself.")
-		return
-	}
-
-	inviterUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", inviterDiscordID)
-	if err != nil || inviterUser == nil || inviterUser.UserID == nil || *inviterUser.UserID == "" {
-		h.sendEphemeralResponse(w, "Link your account first with `/link`.")
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *inviterUser.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, inviterDiscordID, "Authorization required to invite clan members. Please authorize and run /clan invite again.")
-			return
-		}
-		h.logger.Error("failed to get user access token for clan invite", "error", err, "discord_user_id", inviterDiscordID)
-		h.sendEphemeralResponse(w, "Failed to send invite. Please try again.")
-		return
-	}
-
-	targetUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", targetDiscordID)
-	if err != nil || targetUser == nil || targetUser.UserID == nil || *targetUser.UserID == "" {
-		h.sendEphemeralResponse(w, fmt.Sprintf(
-			"<@%s> needs to link their account with `/link`, then run `/clan accept`.",
-			targetDiscordID,
-		))
-		return
-	}
-
-	_, err = h.clanService.InviteMember(ctx, *inviterUser.UserID, accessToken, *targetUser.UserID)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrNotLeaderOrAdmin):
-			h.sendEphemeralResponse(w, "Only clan leaders and admins can invite.")
-		case errors.Is(err, clan.ErrInviteeAlreadyInClan):
-			h.sendEphemeralResponse(w, fmt.Sprintf("<@%s> is already in a clan.", targetDiscordID))
-		case errors.Is(err, clan.ErrInviteAlreadyExists):
-			h.sendEphemeralResponse(w, fmt.Sprintf("An invite for <@%s> already exists.", targetDiscordID))
-		default:
-			h.logger.Error("failed to invite clan member",
-				"error", err,
-				"inviter_discord_id", inviterDiscordID,
-				"invitee_discord_id", targetDiscordID,
-			)
-			h.sendEphemeralResponse(w, "Failed to send invite. Please try again.")
-		}
-		return
-	}
-
-	h.sendEphemeralResponse(w, fmt.Sprintf("Invite sent to <@%s>.", targetDiscordID))
-
-	go func() {
-		dmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		if dmErr := h.sendClanInviteDM(dmCtx, inviterDiscordID, targetDiscordID); dmErr != nil {
-			h.logger.Error("failed to send clan invite DM",
-				"error", dmErr,
-				"inviter_discord_id", inviterDiscordID,
-				"invitee_discord_id", targetDiscordID,
-			)
-		}
-	}()
-}
-
-func (h *Handler) handleClanAcceptCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "Clan feature is not configured. Please contact an administrator.")
-		return
-	}
-
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.sendEphemeralResponse(w, "Link your account first with `/link`.")
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, discordUserID, "Authorization required to accept clan invites. Please authorize and run /clan accept again.")
-			return
-		}
-		h.logger.Error("failed to get user access token for clan accept", "error", err, "discord_user_id", discordUserID)
-		h.sendEphemeralResponse(w, "Action failed. Please try again.")
-		return
-	}
-
-	result, err := h.clanService.AcceptInvite(ctx, *user.UserID, discordUserID, accessToken)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrNoPendingInvite):
-			h.sendEphemeralResponse(w, "You have no pending clan invite.")
-		case errors.Is(err, clan.ErrAlreadyInClan):
-			h.sendEphemeralResponse(w, "Leave your current clan before accepting.")
-		default:
-			h.logger.Error("failed to accept clan invite", "error", err, "discord_user_id", discordUserID)
-			h.sendEphemeralResponse(w, "Action failed. Please try again.")
-		}
-		return
-	}
-
-	groupName := "your clan"
-	if result != nil && strings.TrimSpace(result.GroupName) != "" {
-		groupName = strings.TrimSpace(result.GroupName)
-	}
-	h.sendEphemeralResponse(w, fmt.Sprintf("You've joined clan **%s**!", groupName))
-}
-
-func (h *Handler) handleClanDeclineCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "Clan feature is not configured. Please contact an administrator.")
-		return
-	}
-
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.sendEphemeralResponse(w, "Link your account first with `/link`.")
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, discordUserID, "Authorization required to decline clan invites. Please authorize and run /clan decline again.")
-			return
-		}
-		h.logger.Error("failed to get user access token for clan decline", "error", err, "discord_user_id", discordUserID)
-		h.sendEphemeralResponse(w, "Action failed. Please try again.")
-		return
-	}
-
-	if err = h.clanService.DeclineInvite(ctx, *user.UserID, accessToken); err != nil {
-		switch {
-		case errors.Is(err, clan.ErrNoPendingInvite):
-			h.sendEphemeralResponse(w, "You have no pending clan invite.")
-		default:
-			h.logger.Error("failed to decline clan invite", "error", err, "discord_user_id", discordUserID)
-			h.sendEphemeralResponse(w, "Action failed. Please try again.")
-		}
-		return
-	}
-
-	h.sendEphemeralResponse(w, "Invite declined.")
-}
-
-func (h *Handler) handleClanRequestSyncCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "Clan feature is not configured. Please contact an administrator.")
-		return
-	}
-
-	if interaction == nil || strings.TrimSpace(interaction.ApplicationID) == "" || strings.TrimSpace(interaction.Token) == "" {
-		h.sendEphemeralResponse(w, "Failed to create sync request. Please try again later.")
-		return
-	}
-
-	h.sendDeferredEphemeralResponse(w)
-
-	interactionCopy := *interaction
-	go func() {
-		asyncCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-
-		h.completeClanRequestSync(asyncCtx, &interactionCopy)
-	}()
-}
-
-func (h *Handler) completeClanRequestSync(ctx context.Context, interaction *Interaction) {
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.updateDeferredInteractionResponse(ctx, interaction, "Could not determine your Discord user ID.", nil)
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.updateDeferredInteractionResponse(ctx, interaction, "Could not find a linked game account. Please link your account first.", nil)
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			if h.linkHandler == nil {
-				h.updateDeferredInteractionResponse(ctx, interaction, "Authorization required. Use /link first, then retry.", nil)
-				return
-			}
-
-			oauthURL := h.linkHandler.GenerateOAuthURL(discordUserID)
-			h.updateDeferredInteractionResponse(
-				ctx,
-				interaction,
-				"Authorization required to request clan Discord sync. Please authorize and run /clan request-discord-sync again.",
-				[]Component{
-					{
-						Type: ComponentTypeActionRow,
-						Components: []Component{
-							{
-								Type:  ComponentTypeButton,
-								Style: ButtonStyleLink,
-								Label: "Authorize",
-								URL:   oauthURL,
-							},
-						},
-					},
-				},
-			)
-			return
-		}
-
-		h.logger.Error("failed to get user access token for clan request sync", "error", err, "discord_user_id", discordUserID)
-		h.updateDeferredInteractionResponse(ctx, interaction, "Failed to create sync request. Please try again later.", nil)
-		return
-	}
-
-	result, err := h.clanService.RequestSync(ctx, *user.UserID, discordUserID, accessToken)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrUserNotInClan):
-			h.updateDeferredInteractionResponse(ctx, interaction, "You must be a member of a clan to request Discord sync.", nil)
-		case errors.Is(err, clan.ErrRequestAlreadyOpen):
-			h.updateDeferredInteractionResponse(ctx, interaction, "Your clan already has a pending Discord sync request.", nil)
-		case errors.Is(err, clan.ErrSyncAlreadyActive):
-			h.updateDeferredInteractionResponse(ctx, interaction, "Your clan already has active Discord sync.", nil)
-		default:
-			h.logger.Error("failed to request clan discord sync", "error", err, "discord_user_id", discordUserID)
-			h.updateDeferredInteractionResponse(ctx, interaction, "Failed to create sync request. Please try again later.", nil)
-		}
-		return
-	}
-
-	groupName := ""
-	groupID := ""
-	if result != nil {
-		groupName = strings.TrimSpace(result.GroupName)
-		groupID = strings.TrimSpace(result.GroupID)
-	}
-	if groupName == "" {
-		groupName = "your clan"
-	}
-
-	var message string
-	if result != nil && result.AdminNotified {
-		if strings.TrimSpace(result.AdminChannelID) != "" {
-			message = fmt.Sprintf(
-				"Discord sync request submitted for %s (`%s`). Admins have been notified in <#%s>.",
-				groupName,
-				groupID,
-				strings.TrimSpace(result.AdminChannelID),
-			)
-		} else {
-			message = fmt.Sprintf("Discord sync request submitted for %s (`%s`). Admins have been notified.", groupName, groupID)
-		}
-	} else {
-		message = fmt.Sprintf(
-			"Discord sync request submitted for %s (`%s`). Request saved, but admin notification was not sent. Please contact an admin directly.",
-			groupName,
-			groupID,
-		)
-	}
-	h.updateDeferredInteractionResponse(ctx, interaction, message, nil)
-}
-
-func (h *Handler) handleClanApproveSyncCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if !hasClanAdminPermission(interaction) {
-		h.sendEphemeralResponse(w, "You need admin permissions to approve clan sync requests.")
-		return
-	}
-
-	clanRef := optionString(clanSubcommandOptions(interaction, "approve-sync"), "clan")
-	if clanRef == "" {
-		h.sendEphemeralResponse(w, "Please provide a clan name or ID.")
-		return
-	}
-
-	result, err := h.clanService.ApproveSync(ctx, clanRef)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrRoleBudgetFull):
-			h.sendEphemeralResponse(w, clan.ErrRoleBudgetFull.Error())
-		case errors.Is(err, clan.ErrNoPendingRequest):
-			h.sendEphemeralResponse(w, "No pending sync request was found for that clan.")
-		case errors.Is(err, clan.ErrClanNotFound):
-			h.sendEphemeralResponse(w, "Clan not found.")
-		case errors.Is(err, clan.ErrSyncAlreadyActive):
-			h.sendEphemeralResponse(w, "Clan already has active Discord sync.")
-		default:
-			h.logger.Error("failed to approve clan sync", "error", err, "clan_ref", clanRef)
-			h.sendEphemeralResponse(w, "Failed to approve clan sync request. Please try again later.")
-		}
-		return
-	}
-
-	h.sendEphemeralResponse(w, fmt.Sprintf(
-		"Approved Discord sync for %s (`%s`). Role <@&%s> assigned to %d linked members.",
-		result.GroupName, result.GroupID, result.RoleID, result.AssignedMember,
-	))
-}
-
-func (h *Handler) handleClanRejectSyncCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if !hasClanAdminPermission(interaction) {
-		h.sendEphemeralResponse(w, "You need admin permissions to reject clan sync requests.")
-		return
-	}
-
-	options := clanSubcommandOptions(interaction, "reject-sync")
-	clanRef := optionString(options, "clan")
-	if clanRef == "" {
-		h.sendEphemeralResponse(w, "Please provide a clan name or ID.")
-		return
-	}
-	reason := optionString(options, "reason")
-
-	if err := h.clanService.RejectSync(ctx, clanRef, reason); err != nil {
-		switch {
-		case errors.Is(err, clan.ErrNoPendingRequest):
-			h.sendEphemeralResponse(w, "No pending sync request was found for that clan.")
-		case errors.Is(err, clan.ErrClanNotFound):
-			h.sendEphemeralResponse(w, "Clan not found.")
-		default:
-			h.logger.Error("failed to reject clan sync", "error", err, "clan_ref", clanRef)
-			h.sendEphemeralResponse(w, "Failed to reject clan sync request. Please try again later.")
-		}
-		return
-	}
-
-	h.sendEphemeralResponse(w, "Clan sync request rejected.")
-}
-
-func (h *Handler) handleClanRevokeSyncCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
-	if !hasClanAdminPermission(interaction) {
-		h.sendEphemeralResponse(w, "You need admin permissions to revoke clan sync.")
-		return
-	}
-
-	clanRef := optionString(clanSubcommandOptions(interaction, "revoke-sync"), "clan")
-	if clanRef == "" {
-		h.sendEphemeralResponse(w, "Please provide a clan name or ID.")
-		return
-	}
-
-	result, err := h.clanService.RevokeSync(ctx, clanRef)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrSyncNotActive):
-			h.sendEphemeralResponse(w, "Clan does not have active Discord sync.")
-		case errors.Is(err, clan.ErrClanNotFound):
-			h.sendEphemeralResponse(w, "Clan not found.")
-		default:
-			h.logger.Error("failed to revoke clan sync", "error", err, "clan_ref", clanRef)
-			h.sendEphemeralResponse(w, "Failed to revoke clan sync. Please try again later.")
-		}
-		return
-	}
-
-	h.sendEphemeralResponse(w, fmt.Sprintf(
-		"Revoked Discord sync for clan `%s` and removed role <@&%s>.",
-		result.GroupID,
-		result.RoleID,
-	))
 }
 
 // handlePartyCommand handles the /party command and routes supported subcommands.
@@ -1031,10 +517,6 @@ func (h *Handler) handleComponentInteraction(ctx context.Context, w http.Respons
 		h.handlePartyAccept(ctx, w, interaction, customID)
 	case strings.HasPrefix(customID, "party_decline:"):
 		h.handlePartyDecline(ctx, w, interaction, customID)
-	case strings.HasPrefix(customID, "clan_invite_accept:"):
-		h.handleClanInviteAccept(ctx, w, interaction, customID)
-	case strings.HasPrefix(customID, "clan_invite_decline:"):
-		h.handleClanInviteDecline(ctx, w, interaction, customID)
 	default:
 		h.logger.Warn("unknown component custom_id", "custom_id", customID)
 		http.Error(w, "Not Implemented", http.StatusNotImplemented)
@@ -1070,22 +552,6 @@ func parsePartyDeclineCustomID(customID string) (partyID, inviteeDiscordID strin
 		return "", "", false
 	}
 	return parts[1], parts[2], true
-}
-
-func parseClanInviteAcceptCustomID(customID string) (inviteeDiscordID string, ok bool) {
-	parts := strings.SplitN(customID, ":", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[1]) == "" {
-		return "", false
-	}
-	return strings.TrimSpace(parts[1]), true
-}
-
-func parseClanInviteDeclineCustomID(customID string) (inviteeDiscordID string, ok bool) {
-	parts := strings.SplitN(customID, ":", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[1]) == "" {
-		return "", false
-	}
-	return strings.TrimSpace(parts[1]), true
 }
 
 // handleVersusAccept handles the Accept button click for a versus challenge.
@@ -1319,110 +785,6 @@ func (h *Handler) handlePartyDecline(ctx context.Context, w http.ResponseWriter,
 	h.sendComponentUpdateResponse(w, "You declined the party invitation.", disabledPartyButtons(customID))
 }
 
-func (h *Handler) handleClanInviteAccept(ctx context.Context, w http.ResponseWriter, interaction *Interaction, customID string) {
-	if h.clanService == nil || h.iamClient == nil || h.userTokenProvider == nil {
-		h.sendComponentUpdateResponse(w, "Clan feature is not configured.", nil)
-		return
-	}
-
-	inviteeDiscordID, ok := parseClanInviteAcceptCustomID(customID)
-	if !ok {
-		h.sendComponentUpdateResponse(w, "Invalid clan invitation data.", nil)
-		return
-	}
-
-	clickerID := extractDiscordUserID(interaction)
-	if clickerID != inviteeDiscordID {
-		h.sendComponentUpdateResponse(w, "This invitation is not for you.", nil)
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", clickerID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.sendComponentUpdateResponse(w, "Link your account first with `/link`.", disabledClanInviteButtons(customID))
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendComponentUpdateResponse(w, "Authorization required. Use `/link`, then run `/clan accept`.", disabledClanInviteButtons(customID))
-			return
-		}
-		h.logger.Error("failed to get user access token for clan invite accept", "error", err, "discord_user_id", clickerID)
-		h.sendComponentUpdateResponse(w, "Action failed. Please try again.", disabledClanInviteButtons(customID))
-		return
-	}
-
-	result, err := h.clanService.AcceptInvite(ctx, *user.UserID, clickerID, accessToken)
-	if err != nil {
-		switch {
-		case errors.Is(err, clan.ErrNoPendingInvite):
-			h.sendComponentUpdateResponse(w, "You have no pending clan invite.", disabledClanInviteButtons(customID))
-		case errors.Is(err, clan.ErrAlreadyInClan):
-			h.sendComponentUpdateResponse(w, "Leave your current clan before accepting.", disabledClanInviteButtons(customID))
-		default:
-			h.logger.Error("failed to accept clan invite from DM", "error", err, "discord_user_id", clickerID)
-			h.sendComponentUpdateResponse(w, "Action failed. Please try again.", disabledClanInviteButtons(customID))
-		}
-		return
-	}
-
-	groupName := "your clan"
-	if result != nil && strings.TrimSpace(result.GroupName) != "" {
-		groupName = strings.TrimSpace(result.GroupName)
-	}
-	h.sendComponentUpdateResponse(w, fmt.Sprintf("You've joined clan **%s**!", groupName), disabledClanInviteButtons(customID))
-}
-
-func (h *Handler) handleClanInviteDecline(ctx context.Context, w http.ResponseWriter, interaction *Interaction, customID string) {
-	if h.clanService == nil || h.iamClient == nil || h.userTokenProvider == nil {
-		h.sendComponentUpdateResponse(w, "Clan feature is not configured.", nil)
-		return
-	}
-
-	inviteeDiscordID, ok := parseClanInviteDeclineCustomID(customID)
-	if !ok {
-		h.sendComponentUpdateResponse(w, "Invalid clan invitation data.", nil)
-		return
-	}
-
-	clickerID := extractDiscordUserID(interaction)
-	if clickerID != inviteeDiscordID {
-		h.sendComponentUpdateResponse(w, "This invitation is not for you.", nil)
-		return
-	}
-
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", clickerID)
-	if err != nil || user == nil || user.UserID == nil || *user.UserID == "" {
-		h.sendComponentUpdateResponse(w, "Link your account first with `/link`.", disabledClanInviteButtons(customID))
-		return
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *user.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendComponentUpdateResponse(w, "Authorization required. Use `/link`, then run `/clan decline`.", disabledClanInviteButtons(customID))
-			return
-		}
-		h.logger.Error("failed to get user access token for clan invite decline", "error", err, "discord_user_id", clickerID)
-		h.sendComponentUpdateResponse(w, "Action failed. Please try again.", disabledClanInviteButtons(customID))
-		return
-	}
-
-	if err = h.clanService.DeclineInvite(ctx, *user.UserID, accessToken); err != nil {
-		if errors.Is(err, clan.ErrNoPendingInvite) {
-			h.sendComponentUpdateResponse(w, "You have no pending clan invite.", disabledClanInviteButtons(customID))
-			return
-		}
-		h.logger.Error("failed to decline clan invite from DM", "error", err, "discord_user_id", clickerID)
-		h.sendComponentUpdateResponse(w, "Action failed. Please try again.", disabledClanInviteButtons(customID))
-		return
-	}
-
-	h.sendComponentUpdateResponse(w, "Invite declined.", disabledClanInviteButtons(customID))
-}
-
 func (h *Handler) sendPartyOAuthBootstrapResponse(
 	w http.ResponseWriter,
 	discordUserID, partyID, joinCode, guildID, voiceChannelID string,
@@ -1589,41 +951,6 @@ func disabledPartyButtons(customID string) []Component {
 		if len(parts) == 3 {
 			acceptID = fmt.Sprintf("party_accept:%s:_:_:_", parts[1])
 		}
-	}
-
-	return []Component{
-		{
-			Type: ComponentTypeActionRow,
-			Components: []Component{
-				{
-					Type:     ComponentTypeButton,
-					Style:    ButtonStyleSuccess,
-					Label:    "Accept",
-					CustomID: acceptID,
-					Disabled: true,
-				},
-				{
-					Type:     ComponentTypeButton,
-					Style:    ButtonStyleDanger,
-					Label:    "Decline",
-					CustomID: declineID,
-					Disabled: true,
-				},
-			},
-		},
-	}
-}
-
-func disabledClanInviteButtons(customID string) []Component {
-	var acceptID, declineID string
-	if strings.HasPrefix(customID, "clan_invite_accept:") {
-		inviteeID := strings.TrimPrefix(customID, "clan_invite_accept:")
-		acceptID = customID
-		declineID = "clan_invite_decline:" + inviteeID
-	} else {
-		inviteeID := strings.TrimPrefix(customID, "clan_invite_decline:")
-		declineID = customID
-		acceptID = "clan_invite_accept:" + inviteeID
 	}
 
 	return []Component{
@@ -2150,70 +1477,6 @@ func (h *Handler) sendEphemeralResponse(w http.ResponseWriter, content string) {
 	h.sendResponse(w, response)
 }
 
-func (h *Handler) sendDeferredEphemeralResponse(w http.ResponseWriter) {
-	response := InteractionResponse{
-		Type: InteractionResponseTypeDeferredChannelMessage,
-		Data: &InteractionResponseData{
-			Flags: MessageFlagEphemeral,
-		},
-	}
-	h.sendResponse(w, response)
-}
-
-func (h *Handler) updateDeferredInteractionResponse(
-	ctx context.Context,
-	interaction *Interaction,
-	content string,
-	components []Component,
-) {
-	if interaction == nil {
-		return
-	}
-
-	body := map[string]interface{}{
-		"content": content,
-	}
-	if len(components) > 0 {
-		body["components"] = components
-	}
-
-	payload, err := json.Marshal(body)
-	if err != nil {
-		h.logger.Error("failed to marshal deferred interaction payload", "error", err, "interaction_id", interaction.ID)
-		return
-	}
-
-	endpoint := fmt.Sprintf(
-		"%s/webhooks/%s/%s/messages/@original",
-		discordAPIBase,
-		url.PathEscape(strings.TrimSpace(interaction.ApplicationID)),
-		url.PathEscape(strings.TrimSpace(interaction.Token)),
-	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		h.logger.Error("failed to create deferred interaction request", "error", err, "interaction_id", interaction.ID)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		h.logger.Error("failed to update deferred interaction response", "error", err, "interaction_id", interaction.ID)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		respBody, _ := io.ReadAll(resp.Body)
-		h.logger.Error(
-			"discord deferred interaction update failed",
-			"status_code", resp.StatusCode,
-			"body", string(respBody),
-			"interaction_id", interaction.ID,
-		)
-	}
-}
-
 func (h *Handler) sendOAuthConsentResponse(w http.ResponseWriter, discordUserID, content string) {
 	if h.linkHandler == nil {
 		h.sendEphemeralResponse(w, "Authorization required. Use /link first, then retry.")
@@ -2694,9 +1957,6 @@ func normalizeVoiceChannelID(voiceChannelID string) string {
 }
 
 func (h *Handler) resolvePartyVoiceChannelID(ctx context.Context, partyID string) string {
-	if voiceChannelID := h.getPartyVoiceChannel(partyID); voiceChannelID != "" {
-		return voiceChannelID
-	}
 	if h.partyCache == nil || partyID == "" {
 		return ""
 	}
@@ -2706,11 +1966,7 @@ func (h *Handler) resolvePartyVoiceChannelID(ctx context.Context, partyID string
 		h.logger.Warn("failed to resolve party voice channel from cache", "error", err, "party_id", partyID)
 		return ""
 	}
-	voiceChannelID = normalizeVoiceChannelID(voiceChannelID)
-	if voiceChannelID != "" {
-		h.setPartyVoiceChannel(partyID, voiceChannelID)
-	}
-	return voiceChannelID
+	return normalizeVoiceChannelID(voiceChannelID)
 }
 
 func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) {
@@ -2728,29 +1984,6 @@ func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, guildID, voic
 	}
 }
 
-func (h *Handler) setPartyVoiceChannel(partyID, voiceChannelID string) {
-	if partyID == "" || voiceChannelID == "" {
-		return
-	}
-	h.partyVoiceMu.Lock()
-	defer h.partyVoiceMu.Unlock()
-	if h.partyVoiceChannels == nil {
-		h.partyVoiceChannels = make(map[string]string)
-	}
-	h.partyVoiceChannels[partyID] = voiceChannelID
-}
-
-func (h *Handler) getPartyVoiceChannel(partyID string) string {
-	if partyID == "" {
-		return ""
-	}
-	h.partyVoiceMu.RLock()
-	defer h.partyVoiceMu.RUnlock()
-	if h.partyVoiceChannels == nil {
-		return ""
-	}
-	return h.partyVoiceChannels[partyID]
-}
 
 func (h *Handler) resolveAGSUserIDByDiscordID(ctx context.Context, discordUserID string) (string, error) {
 	if h.partyUserResolver != nil {
@@ -2881,7 +2114,6 @@ func (h *Handler) createPartyAsync(
 		} else {
 			voiceChannelID = voiceChannel.ID
 			h.logger.Info("voice channel created", "channel_id", voiceChannelID, "name", voiceChannelName)
-			h.setPartyVoiceChannel(partyID, voiceChannelID)
 			h.cachePartyMetadata(ctx, partyID, guildID, voiceChannelID, leaderDiscordID)
 
 			if moveErr := h.discordClient.MoveUserToVoiceChannel(ctx, guildID, leaderDiscordID, voiceChannelID); moveErr != nil {
@@ -2948,74 +2180,8 @@ func partySubcommandOptions(interaction *Interaction, subcommandName string) []I
 	return nil
 }
 
-func clanSubcommandOptions(interaction *Interaction, subcommandName string) []InteractionDataOption {
-	if interaction == nil || interaction.Data == nil {
-		return nil
-	}
-	options := interaction.Data.Options
-	if len(options) == 0 {
-		return nil
-	}
-	first := options[0]
-	if first.Type == discordOptionTypeSubcommand && first.Name == subcommandName {
-		return first.Options
-	}
-	return nil
-}
-
-func optionString(options []InteractionDataOption, optionName string) string {
-	for _, opt := range options {
-		if optionName != "" && opt.Name != optionName {
-			continue
-		}
-		if value, ok := opt.Value.(string); ok {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
-func hasClanAdminPermission(interaction *Interaction) bool {
-	if interaction == nil || interaction.Member == nil {
-		return false
-	}
-
-	raw := strings.TrimSpace(interaction.Member.Permissions)
-	if raw == "" {
-		return false
-	}
-
-	value, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		return false
-	}
-
-	const (
-		permissionAdministrator = 1 << 3
-		permissionManageGuild   = 1 << 5
-		permissionManageRoles   = 1 << 28
-	)
-
-	return value&permissionAdministrator != 0 ||
-		value&permissionManageGuild != 0 ||
-		value&permissionManageRoles != 0
-}
-
 func partyTargetDiscordUserID(interaction *Interaction, subcommandName string) (string, bool) {
 	options := partySubcommandOptions(interaction, subcommandName)
-	if len(options) == 0 {
-		return "", false
-	}
-	for _, opt := range options {
-		if uid, ok := opt.Value.(string); ok && uid != "" {
-			return uid, true
-		}
-	}
-	return "", false
-}
-
-func clanTargetDiscordUserID(interaction *Interaction, subcommandName string) (string, bool) {
-	options := clanSubcommandOptions(interaction, subcommandName)
 	if len(options) == 0 {
 		return "", false
 	}
@@ -3106,36 +2272,6 @@ func (h *Handler) sendPartyInviteDM(ctx context.Context, leaderDiscordID, invite
 					Style:    ButtonStyleDanger,
 					Label:    "Decline",
 					CustomID: fmt.Sprintf("party_decline:%s:%s", partyID, inviteeDiscordID),
-				},
-			},
-		},
-	}
-
-	return h.discordClient.SendMessage(ctx, dmChannelID, content, components)
-}
-
-func (h *Handler) sendClanInviteDM(ctx context.Context, inviterDiscordID, inviteeDiscordID string) error {
-	dmChannelID, err := h.discordClient.CreateDMChannel(ctx, inviteeDiscordID)
-	if err != nil {
-		return fmt.Errorf("create DM channel: %w", err)
-	}
-
-	content := fmt.Sprintf("<@%s> invited you to join their clan!", inviterDiscordID)
-	components := []Component{
-		{
-			Type: ComponentTypeActionRow,
-			Components: []Component{
-				{
-					Type:     ComponentTypeButton,
-					Style:    ButtonStyleSuccess,
-					Label:    "Accept",
-					CustomID: fmt.Sprintf("clan_invite_accept:%s", inviteeDiscordID),
-				},
-				{
-					Type:     ComponentTypeButton,
-					Style:    ButtonStyleDanger,
-					Label:    "Decline",
-					CustomID: fmt.Sprintf("clan_invite_decline:%s", inviteeDiscordID),
 				},
 			},
 		},
