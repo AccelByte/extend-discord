@@ -48,6 +48,9 @@ type Handler struct {
 	partySessionOps        PartySessionOps
 	partyUserResolver      func(ctx context.Context, discordUserID string) (string, error)
 	partyCache             PartyCache
+	clanSyncConfigGetter   func() *config.ClanSyncCloudSaveConfig
+	clanSyncConfigUpdater  func(ctx context.Context, cfg *config.ClanSyncCloudSaveConfig) error
+	groupClient            *ags.GroupClient
 	launchRedirectBaseURL  string
 }
 
@@ -146,6 +149,17 @@ func (h *Handler) SetPartySessionOps(ops PartySessionOps) {
 // SetPartyCache sets CloudSave-backed party metadata cache.
 func (h *Handler) SetPartyCache(cache PartyCache) {
 	h.partyCache = cache
+}
+
+// SetClanSyncService sets the clan sync config getter/updater and group client for /clan commands.
+func (h *Handler) SetClanSyncService(
+	configGetter func() *config.ClanSyncCloudSaveConfig,
+	configUpdater func(ctx context.Context, cfg *config.ClanSyncCloudSaveConfig) error,
+	groupClient *ags.GroupClient,
+) {
+	h.clanSyncConfigGetter = configGetter
+	h.clanSyncConfigUpdater = configUpdater
+	h.groupClient = groupClient
 }
 
 // ServeHTTP implements http.Handler.
@@ -252,6 +266,8 @@ func (h *Handler) handleApplicationCommand(ctx context.Context, w http.ResponseW
 		h.handleMatchCommand(ctx, w, interaction)
 	case "party":
 		h.handlePartyCommand(ctx, w, interaction)
+	case "clan":
+		h.handleClanCommand(ctx, w, interaction)
 	case "create-party", "create_party", "createparty":
 		// Backward compatibility while slash command registration migrates to /party create.
 		h.handleCreatePartyCommand(ctx, w, interaction)
@@ -1477,6 +1493,19 @@ func (h *Handler) sendEphemeralResponse(w http.ResponseWriter, content string) {
 	h.sendResponse(w, response)
 }
 
+// sendDeferredEphemeralResponse sends a deferred ephemeral response (type 5).
+// The caller must follow up by editing the original response via the webhook endpoint.
+func (h *Handler) sendDeferredEphemeralResponse(w http.ResponseWriter) {
+	response := InteractionResponse{
+		Type: InteractionResponseTypeDeferredChannelMessage,
+		Data: &InteractionResponseData{
+			Flags: MessageFlagEphemeral,
+		},
+	}
+
+	h.sendResponse(w, response)
+}
+
 func (h *Handler) sendOAuthConsentResponse(w http.ResponseWriter, discordUserID, content string) {
 	if h.linkHandler == nil {
 		h.sendEphemeralResponse(w, "Authorization required. Use /link first, then retry.")
@@ -1984,7 +2013,6 @@ func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, guildID, voic
 	}
 }
 
-
 func (h *Handler) resolveAGSUserIDByDiscordID(ctx context.Context, discordUserID string) (string, error) {
 	if h.partyUserResolver != nil {
 		return h.partyUserResolver(ctx, discordUserID)
@@ -2278,4 +2306,160 @@ func (h *Handler) sendPartyInviteDM(ctx context.Context, leaderDiscordID, invite
 	}
 
 	return h.discordClient.SendMessage(ctx, dmChannelID, content, components)
+}
+
+// handleClanCommand handles the /clan command and routes supported subcommands.
+func (h *Handler) handleClanCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	options := interaction.Data.Options
+	if len(options) == 0 {
+		h.sendEphemeralResponse(w, "Please specify a subcommand.")
+		return
+	}
+
+	subcommand := options[0]
+	switch subcommand.Name {
+	case "request-discord-sync":
+		h.handleRequestDiscordSync(ctx, w, interaction)
+	default:
+		h.sendEphemeralResponse(w, fmt.Sprintf("Unknown subcommand: %s", subcommand.Name))
+	}
+}
+
+// handleRequestDiscordSync handles the /clan request-discord-sync subcommand.
+// Sends a deferred response immediately, then processes in background.
+func (h *Handler) handleRequestDiscordSync(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	// Respond immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
+
+	appID := interaction.ApplicationID
+	token := interaction.Token
+	discordUserID := interaction.Member.User.ID
+
+	go h.processRequestDiscordSync(appID, token, discordUserID)
+}
+
+// processRequestDiscordSync runs the clan sync request logic in the background
+// and edits the deferred interaction response with the result.
+func (h *Handler) processRequestDiscordSync(appID, token, discordUserID string) {
+	ctx := context.Background()
+
+	editResponse := func(msg string) {
+		if h.discordClient == nil {
+			return
+		}
+		if err := h.discordClient.EditOriginalInteractionResponse(ctx, appID, token, msg); err != nil {
+			h.logger.Error("failed to edit interaction response", "error", err)
+		}
+	}
+
+	// 1. Check user is linked
+	abUserID, err := h.resolveAGSUserIDByDiscordID(ctx, discordUserID)
+	if err != nil || abUserID == "" {
+		editResponse("You must link your account first. Use `/link` to get started.")
+		return
+	}
+
+	// 2. Get user's access token
+	if h.userTokenProvider == nil {
+		editResponse("Clan features are not configured.")
+		return
+	}
+	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, abUserID)
+	if err != nil {
+		h.logger.Error("failed to get access token for clan sync", "error", err, "ab_user_id", abUserID)
+		editResponse("Failed to get your account credentials. Please re-link with `/link`.")
+		return
+	}
+
+	// 3. Get user's group info
+	if h.groupClient == nil {
+		editResponse("Clan features are not configured.")
+		return
+	}
+	groupInfo, err := h.groupClient.GetUserGroupInfo(ctx, accessToken, abUserID)
+	if err != nil || groupInfo == nil || groupInfo.GroupID == nil {
+		editResponse("You are not in a clan. Join or create a clan first.")
+		return
+	}
+
+	groupID := *groupInfo.GroupID
+
+	// 4. Get group details for name and admin role check
+	group, err := h.groupClient.GetGroupByID(ctx, groupID)
+	if err != nil || group == nil {
+		h.logger.Error("failed to get group details", "error", err, "group_id", groupID)
+		editResponse("Failed to retrieve clan details. Please try again.")
+		return
+	}
+
+	groupName := ""
+	if group.GroupName != nil {
+		groupName = *group.GroupName
+	}
+
+	// 5. Check if user is group admin (leader)
+	isLeader := false
+	if group.ConfigurationCode != nil {
+		adminRoleID, roleErr := h.groupClient.GetGroupConfigAdminRoleID(ctx, *group.ConfigurationCode)
+		if roleErr == nil && adminRoleID != "" {
+			for _, roleID := range groupInfo.MemberRoleID {
+				if roleID == adminRoleID {
+					isLeader = true
+					break
+				}
+			}
+		}
+	}
+	if !isLeader {
+		editResponse("Only clan leaders can request Discord sync.")
+		return
+	}
+
+	// 6. Check for existing request; reuse revoked/rejected entries
+	cfg := h.clanSyncConfigGetter()
+	if cfg == nil {
+		cfg = &config.ClanSyncCloudSaveConfig{MaxSyncedClans: 50}
+	}
+
+	existingIdx := -1
+	for i, req := range cfg.Requests {
+		if req.ABGroupID == groupID {
+			if req.Status == "pending" || req.Status == "approved" {
+				editResponse(fmt.Sprintf("Your clan **%s** already has a %s sync request.", groupName, req.Status))
+				return
+			}
+			// Revoked or rejected — reuse this entry
+			existingIdx = i
+		}
+	}
+
+	// 7. Create or update request
+	if existingIdx >= 0 {
+		cfg.Requests[existingIdx].Status = "pending"
+		cfg.Requests[existingIdx].GroupName = groupName
+		cfg.Requests[existingIdx].RequesterABUserID = abUserID
+		cfg.Requests[existingIdx].RequesterDiscordID = discordUserID
+		cfg.Requests[existingIdx].RequestedAt = time.Now().UTC().Format(time.RFC3339)
+		cfg.Requests[existingIdx].DiscordRoleID = ""
+		cfg.Requests[existingIdx].RejectReason = ""
+		cfg.Requests[existingIdx].DecidedAt = ""
+		cfg.Requests[existingIdx].DecidedBy = ""
+	} else {
+		cfg.Requests = append(cfg.Requests, config.ClanSyncRequest{
+			ABGroupID:          groupID,
+			GroupName:          groupName,
+			RequesterABUserID:  abUserID,
+			RequesterDiscordID: discordUserID,
+			Status:             "pending",
+			RequestedAt:        time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
+	if err := h.clanSyncConfigUpdater(ctx, cfg); err != nil {
+		h.logger.Error("failed to save clan sync request", "error", err)
+		editResponse("Failed to submit sync request. Please try again.")
+		return
+	}
+
+	editResponse(fmt.Sprintf("Discord sync requested for **%s**. An admin will review your request.", groupName))
 }

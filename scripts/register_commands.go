@@ -171,94 +171,13 @@ func main() {
 		},
 		{
 			Name:        "clan",
-			Description: "Clan commands",
+			Description: "Clan-related commands",
 			Type:        1,
 			Options: []CommandOption{
 				{
-					Name:        "create",
-					Description: "Create a new clan",
-					Type:        1, // SUB_COMMAND
-					Options: []CommandOption{
-						{
-							Name:        "name",
-							Description: "Clan name",
-							Type:        3, // STRING
-							Required:    true,
-						},
-					},
-				},
-				{
-					Name:        "invite",
-					Description: "Invite a user to your clan (Leader/Admin only)",
-					Type:        1, // SUB_COMMAND
-					Options: []CommandOption{
-						{
-							Name:        "user",
-							Description: "User to invite",
-							Type:        6, // USER
-							Required:    true,
-						},
-					},
-				},
-				{
-					Name:        "accept",
-					Description: "Accept your pending clan invite",
-					Type:        1, // SUB_COMMAND
-				},
-				{
-					Name:        "decline",
-					Description: "Decline your pending clan invite",
-					Type:        1, // SUB_COMMAND
-				},
-				{
 					Name:        "request-discord-sync",
-					Description: "Request Discord role sync for your clan",
+					Description: "Request Discord role sync for your clan (leader only)",
 					Type:        1, // SUB_COMMAND
-				},
-				{
-					Name:        "approve-sync",
-					Description: "Approve a clan Discord sync request (Admin)",
-					Type:        1, // SUB_COMMAND
-					Options: []CommandOption{
-						{
-							Name:        "clan",
-							Description: "Clan name or ID",
-							Type:        3, // STRING
-							Required:    true,
-						},
-					},
-				},
-				{
-					Name:        "reject-sync",
-					Description: "Reject a clan Discord sync request (Admin)",
-					Type:        1, // SUB_COMMAND
-					Options: []CommandOption{
-						{
-							Name:        "clan",
-							Description: "Clan name or ID",
-							Type:        3, // STRING
-							Required:    true,
-						},
-						{
-							Name:        "reason",
-							Description: "Optional rejection reason",
-							Type:        3, // STRING
-							Required:    false,
-						},
-					},
-				},
-				{
-					Name:        "revoke-sync",
-					Description: "Revoke clan Discord sync (Admin)",
-					Type:        1, // SUB_COMMAND
-					Options: []CommandOption{
-						{
-							Name:        "clan",
-							Description: "Clan name or ID",
-							Type:        3, // STRING
-							Required:    true,
-						},
-					},
 				},
 			},
 		},

@@ -36,7 +36,7 @@ const navItems: NavItem[] = [
       { label: 'Rank Command', href: '/config/rank' },
       { label: 'Session Config', href: '/config/match' },
       { label: 'Party Config', href: '/config/party' },
-      { label: 'Clan Config', href: '/config/clan' },
+      { label: 'Clan Sync', href: '/config/clan-sync' },
     ],
   },
 ];

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
+	groupconfigclient "github.com/AccelByte/accelbyte-go-sdk/group-sdk/pkg/groupclient/configuration"
 	groupclient "github.com/AccelByte/accelbyte-go-sdk/group-sdk/pkg/groupclient/group"
 	groupmemberclient "github.com/AccelByte/accelbyte-go-sdk/group-sdk/pkg/groupclient/group_member"
 	"github.com/AccelByte/accelbyte-go-sdk/group-sdk/pkg/groupclientmodels"
@@ -18,8 +18,9 @@ import (
 )
 
 type GroupClient struct {
-	groupService       *groupsvc.GroupService
-	groupMemberService *groupsvc.GroupMemberService
+	groupService         *groupsvc.GroupService
+	groupMemberService   *groupsvc.GroupMemberService
+	configurationService *groupsvc.ConfigurationService
 }
 
 func NewGroupClient(tokenRepo repository.TokenRepository, configRepo repository.ConfigRepository) *GroupClient {
@@ -32,6 +33,11 @@ func NewGroupClient(tokenRepo repository.TokenRepository, configRepo repository.
 			TokenRepository:  tokenRepo,
 		},
 		groupMemberService: &groupsvc.GroupMemberService{
+			Client:           client,
+			ConfigRepository: configRepo,
+			TokenRepository:  tokenRepo,
+		},
+		configurationService: &groupsvc.ConfigurationService{
 			Client:           client,
 			ConfigRepository: configRepo,
 			TokenRepository:  tokenRepo,
@@ -144,64 +150,6 @@ func (c *GroupClient) ListGroupMemberUserIDs(ctx context.Context, groupID string
 	return result, nil
 }
 
-func (c *GroupClient) CreateGroup(
-	ctx context.Context,
-	accessToken string,
-	groupName string,
-) (*groupclientmodels.ModelsGroupResponseV1, error) {
-	namespace, err := namespaceFromEnv()
-	if err != nil {
-		return nil, err
-	}
-	groupName = strings.TrimSpace(groupName)
-	if groupName == "" {
-		return nil, fmt.Errorf("group name is required")
-	}
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return nil, fmt.Errorf("access token is required")
-	}
-
-	configurationCode := strings.TrimSpace(os.Getenv("AB_GROUP_CONFIGURATION_CODE"))
-	if configurationCode == "" {
-		configurationCode = "initialConfigurationCode"
-	}
-	region := strings.TrimSpace(os.Getenv("AB_GROUP_REGION"))
-	if region == "" {
-		region = "us-west-1"
-	}
-	groupType := "PRIVATE"
-	groupIcon := ""
-	groupDescription := groupName
-	groupMaxMember := int32(100)
-	if raw := strings.TrimSpace(os.Getenv("AB_CLAN_GROUP_MAX_MEMBER")); raw != "" {
-		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
-			groupMaxMember = int32(parsed)
-		}
-	}
-
-	params := groupclient.NewCreateNewGroupPublicV1Params()
-	params.Context = ctx
-	params.Namespace = namespace
-	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
-	params.Body = &groupclientmodels.ModelsPublicCreateNewGroupRequestV1{
-		ConfigurationCode: &configurationCode,
-		CustomAttributes:  map[string]interface{}{},
-		GroupDescription:  &groupDescription,
-		GroupIcon:         &groupIcon,
-		GroupMaxMember:    &groupMaxMember,
-		GroupName:         &groupName,
-		GroupRegion:       &region,
-		GroupRules: &groupclientmodels.ModelsGroupRule{
-			GroupCustomRule:      map[string]interface{}{},
-			GroupPredefinedRules: []*groupclientmodels.ModelsRule{},
-		},
-		GroupType: &groupType,
-	}
-
-	return c.groupService.CreateNewGroupPublicV1Short(params)
-}
-
 func (c *GroupClient) GetUserGroupInfo(
 	ctx context.Context,
 	accessToken string,
@@ -229,85 +177,30 @@ func (c *GroupClient) GetUserGroupInfo(
 	return c.groupMemberService.GetUserGroupInformationPublicV1Short(params)
 }
 
-func (c *GroupClient) InviteToGroup(
-	ctx context.Context,
-	accessToken string,
-	inviteeUserID string,
-) (*groupclientmodels.ModelsUserInvitationResponseV1, error) {
+// GetGroupConfigAdminRoleID returns the admin role ID for the given group configuration code.
+func (c *GroupClient) GetGroupConfigAdminRoleID(ctx context.Context, configurationCode string) (string, error) {
 	namespace, err := namespaceFromEnv()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return nil, fmt.Errorf("access token is required")
-	}
-	inviteeUserID = strings.TrimSpace(inviteeUserID)
-	if inviteeUserID == "" {
-		return nil, fmt.Errorf("invitee user ID is required")
+	configurationCode = strings.TrimSpace(configurationCode)
+	if configurationCode == "" {
+		return "", fmt.Errorf("configuration code is required")
 	}
 
-	params := groupmemberclient.NewInviteGroupPublicV1Params()
+	params := groupconfigclient.NewGetGroupConfigurationAdminV1Params()
 	params.Context = ctx
 	params.Namespace = namespace
-	params.UserID = inviteeUserID
-	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
+	params.ConfigurationCode = configurationCode
 
-	return c.groupMemberService.InviteGroupPublicV1Short(params)
-}
-
-func (c *GroupClient) AcceptGroupInvitation(
-	ctx context.Context,
-	accessToken string,
-	groupID string,
-) (*groupclientmodels.ModelsMemberRequestGroupResponseV1, error) {
-	namespace, err := namespaceFromEnv()
+	resp, err := c.configurationService.GetGroupConfigurationAdminV1Short(params)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("get group configuration: %w", err)
 	}
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return nil, fmt.Errorf("access token is required")
+	if resp == nil || resp.GroupAdminRoleID == nil {
+		return "", fmt.Errorf("group configuration has no admin role ID")
 	}
-	groupID = strings.TrimSpace(groupID)
-	if groupID == "" {
-		return nil, fmt.Errorf("group ID is required")
-	}
-
-	params := groupmemberclient.NewAcceptGroupInvitationPublicV1Params()
-	params.Context = ctx
-	params.Namespace = namespace
-	params.GroupID = groupID
-	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
-
-	return c.groupMemberService.AcceptGroupInvitationPublicV1Short(params)
-}
-
-func (c *GroupClient) RejectGroupInvitation(
-	ctx context.Context,
-	accessToken string,
-	groupID string,
-) (*groupclientmodels.ModelsMemberRequestGroupResponseV1, error) {
-	namespace, err := namespaceFromEnv()
-	if err != nil {
-		return nil, err
-	}
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return nil, fmt.Errorf("access token is required")
-	}
-	groupID = strings.TrimSpace(groupID)
-	if groupID == "" {
-		return nil, fmt.Errorf("group ID is required")
-	}
-
-	params := groupmemberclient.NewRejectGroupInvitationPublicV1Params()
-	params.Context = ctx
-	params.Namespace = namespace
-	params.GroupID = groupID
-	params.AuthInfoWriter = openapiclient.BearerToken(accessToken)
-
-	return c.groupMemberService.RejectGroupInvitationPublicV1Short(params)
+	return *resp.GroupAdminRoleID, nil
 }
 
 func namespaceFromEnv() (string, error) {

@@ -53,8 +53,8 @@ type InteractionData struct {
 	Name          string                  `json:"name"`
 	Type          int                     `json:"type"`
 	Options       []InteractionDataOption `json:"options,omitempty"`
-	CustomID      string                  `json:"custom_id,omitempty"`      // For component interactions (type 3)
-	ComponentType int                     `json:"component_type,omitempty"` // For component interactions (type 3)
+	CustomID      string                  `json:"custom_id,omitempty"`       // For component interactions (type 3)
+	ComponentType int                     `json:"component_type,omitempty"`  // For component interactions (type 3)
 }
 
 // InteractionDataOption represents a command option.
@@ -76,10 +76,15 @@ type User struct {
 
 // Member represents a guild member.
 type Member struct {
-	User        *User    `json:"user,omitempty"`
-	Nick        string   `json:"nick,omitempty"`
-	Roles       []string `json:"roles"`
-	Permissions string   `json:"permissions,omitempty"`
+	User  *User    `json:"user,omitempty"`
+	Nick  string   `json:"nick,omitempty"`
+	Roles []string `json:"roles"`
+}
+
+// CreateRoleRequest is the request body for creating a Discord guild role.
+type CreateRoleRequest struct {
+	Name  string `json:"name"`
+	Color int    `json:"color,omitempty"`
 }
 
 // Role represents a Discord guild role.
@@ -142,7 +147,7 @@ const (
 // Channel represents a Discord channel (guild text, voice, category, etc.).
 type Channel struct {
 	ID       string `json:"id"`
-	Type     int    `json:"type"` // 0=text, 2=voice, 4=category
+	Type     int    `json:"type"`     // 0=text, 2=voice, 4=category
 	GuildID  string `json:"guild_id"`
 	Name     string `json:"name"`
 	ParentID string `json:"parent_id,omitempty"`

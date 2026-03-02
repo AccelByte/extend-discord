@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 const defaultDiscordAPIBase = "https://discord.com/api/v10"
@@ -25,6 +24,15 @@ type RoleClient struct {
 func NewRoleClient(botToken string) *RoleClient {
 	return &RoleClient{
 		baseURL:    defaultDiscordAPIBase,
+		botToken:   botToken,
+		httpClient: http.DefaultClient,
+	}
+}
+
+// NewRoleClientWithBaseURL creates a RoleClient with a custom base URL (for testing).
+func NewRoleClientWithBaseURL(botToken, baseURL string) *RoleClient {
+	return &RoleClient{
+		baseURL:    baseURL,
 		botToken:   botToken,
 		httpClient: http.DefaultClient,
 	}
@@ -130,65 +138,64 @@ func (c *RoleClient) GetGuildRoles(ctx context.Context, guildID string) ([]Role,
 	return roles, nil
 }
 
-// CreateGuildRole creates a role in a guild and returns the new role ID.
-func (c *RoleClient) CreateGuildRole(ctx context.Context, guildID, roleName string) (string, error) {
-	url := fmt.Sprintf("%s/guilds/%s/roles", c.baseURL, guildID)
-
-	payload, err := json.Marshal(map[string]string{
-		"name": roleName,
-	})
+// CreateGuildRole creates a new role in a guild.
+// POST /guilds/{guildID}/roles
+func (c *RoleClient) CreateGuildRole(ctx context.Context, guildID string, name string, color int) (*Role, error) {
+	body := CreateRoleRequest{
+		Name:  name,
+		Color: color,
+	}
+	jsonBody, err := json.Marshal(body)
 	if err != nil {
-		return "", fmt.Errorf("marshal create role payload: %w", err)
+		return nil, fmt.Errorf("failed to marshal role request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	url := fmt.Sprintf("%s/guilds/%s/roles", c.baseURL, guildID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBody))
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bot "+c.botToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("failed to create guild role: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("discord create guild role failed: status=%d body=%s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("discord API error creating role (status %d): %s", resp.StatusCode, string(respBody))
 	}
 
 	var role Role
-	if err = json.NewDecoder(resp.Body).Decode(&role); err != nil {
-		return "", err
+	if err := json.NewDecoder(resp.Body).Decode(&role); err != nil {
+		return nil, fmt.Errorf("failed to decode role response: %w", err)
 	}
-	if strings.TrimSpace(role.ID) == "" {
-		return "", fmt.Errorf("discord create guild role returned empty role ID")
-	}
-	return role.ID, nil
+	return &role, nil
 }
 
-// DeleteGuildRole deletes a role in a guild.
-func (c *RoleClient) DeleteGuildRole(ctx context.Context, guildID, roleID string) error {
+// DeleteGuildRole deletes a role from a guild.
+// DELETE /guilds/{guildID}/roles/{roleID}
+func (c *RoleClient) DeleteGuildRole(ctx context.Context, guildID string, roleID string) error {
 	url := fmt.Sprintf("%s/guilds/%s/roles/%s", c.baseURL, guildID, roleID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bot "+c.botToken)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to delete guild role: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("discord delete guild role failed: status=%d body=%s", resp.StatusCode, string(body))
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("discord API error deleting role (status %d): %s", resp.StatusCode, string(respBody))
 	}
-
 	return nil
 }
 
@@ -399,6 +406,37 @@ func (c *RoleClient) DisconnectUserFromVoice(ctx context.Context, guildID, userI
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		respBody, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("disconnect user from voice failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	return nil
+}
+
+// EditOriginalInteractionResponse edits the original deferred interaction response.
+// PATCH /webhooks/{applicationID}/{interactionToken}/messages/@original
+func (c *RoleClient) EditOriginalInteractionResponse(ctx context.Context, applicationID, interactionToken, content string) error {
+	url := fmt.Sprintf("%s/webhooks/%s/%s/messages/@original", c.baseURL, applicationID, interactionToken)
+
+	body := map[string]string{"content": content}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal edit body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("edit interaction response failed (status %d): %s", resp.StatusCode, string(respBody))
 	}
 
 	return nil

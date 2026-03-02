@@ -20,7 +20,7 @@ import { useMatchConfig } from '../hooks/useMatchConfig';
 import { useGameLaunchConfig } from '../hooks/useGameLaunchConfig';
 import { useDiscordRoleAliases } from '../hooks/useDiscordRoles';
 import { usePartyConfig } from '../hooks/usePartyConfig';
-import { useClanConfig } from '../hooks/useClanConfig';
+import { useClanSync } from '../hooks/useClanSync';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -83,7 +83,7 @@ export default function Dashboard() {
   const { data: gameLaunchConfig, isLoading: gameLaunchLoading } = useGameLaunchConfig();
   const { data: roleAliasesData, isLoading: roleAliasesLoading } = useDiscordRoleAliases();
   const { data: partyConfig, isLoading: partyLoading } = usePartyConfig();
-  const { data: clanConfig, isLoading: clanLoading } = useClanConfig();
+  const { data: clanSyncData, isLoading: clanSyncLoading } = useClanSync();
 
   const mappingsCount = mappingsData?.mappings?.length ?? 0;
   const enabledMappingsCount = mappingsData?.mappings?.filter((m) => m.enabled).length ?? 0;
@@ -100,14 +100,12 @@ export default function Dashboard() {
     partyConfig?.sessionTemplateName?.trim() && partyConfig?.voiceChannelCategory?.trim()
   );
   const isPartyConfigured = Boolean(partyConfig?.enabled && hasPartyRequiredFields);
-  const isClanConfigured = Boolean(
-    clanConfig &&
-    clanConfig.maxDiscordSyncedClans > 0 &&
-    clanConfig.maxDiscordSyncedClans <= 250
-  );
   const roleAliasesCount = roleAliasesData?.roles
     ? Object.keys(roleAliasesData.roles).length
     : 0;
+  const clanSyncPending = clanSyncData?.summary?.pending ?? 0;
+  const clanSyncApproved = clanSyncData?.summary?.approved ?? 0;
+  const hasClanSyncRequests = (clanSyncData?.summary?.total ?? 0) > 0;
 
   return (
     <div>
@@ -247,19 +245,6 @@ export default function Dashboard() {
         />
 
         <FeatureStatusCard
-          title="Clan Config"
-          icon={<Shield className="h-4 w-4" />}
-          isConfigured={isClanConfigured}
-          summary={
-            clanConfig
-              ? `${clanConfig.maxDiscordSyncedClans} max synced clans`
-              : undefined
-          }
-          linkTo="/config/clan"
-          isLoading={clanLoading}
-        />
-
-        <FeatureStatusCard
           title="Role Aliases"
           icon={<Users className="h-4 w-4" />}
           isConfigured={roleAliasesCount > 0}
@@ -270,6 +255,19 @@ export default function Dashboard() {
           }
           linkTo="/config/role-mappings"
           isLoading={roleAliasesLoading}
+        />
+
+        <FeatureStatusCard
+          title="Clan Sync"
+          icon={<Shield className="h-4 w-4" />}
+          isConfigured={hasClanSyncRequests}
+          summary={
+            hasClanSyncRequests
+              ? `${clanSyncApproved} approved • ${clanSyncPending} pending`
+              : undefined
+          }
+          linkTo="/config/clan-sync"
+          isLoading={clanSyncLoading}
         />
       </div>
 
@@ -314,9 +312,9 @@ export default function Dashboard() {
             </Link>
           </Button>
           <Button variant="outline" asChild>
-            <Link to="/config/clan">
+            <Link to="/config/clan-sync">
               <Shield className="h-4 w-4 mr-2" />
-              Clan Config
+              Clan Sync
             </Link>
           </Button>
         </CardContent>

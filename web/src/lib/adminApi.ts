@@ -315,38 +315,6 @@ export async function updatePartyConfig(config: PartyConfig): Promise<PartyConfi
   return response.json();
 }
 
-// Clan config types
-export interface ClanConfig {
-  maxDiscordSyncedClans: number;
-  adminNotificationChannelId: string;
-}
-
-export async function getClanConfig(): Promise<ClanConfig> {
-  const response = await fetch(`${getApiBaseUrl()}/clan`, {
-    credentials: 'include',
-  });
-  if (!response.ok) {
-    throw new Error('Failed to fetch clan config');
-  }
-  return response.json();
-}
-
-export async function updateClanConfig(config: ClanConfig): Promise<ClanConfig> {
-  const response = await fetch(`${getApiBaseUrl()}/clan`, {
-    method: 'PUT',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(config),
-  });
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(error.message || 'Failed to update clan config');
-  }
-  return response.json();
-}
-
 // Game Launch config types
 export interface GameLaunchConfig {
   launchCommands: Record<string, string>;
@@ -474,4 +442,94 @@ export async function deleteStatisticsRoleMapping(id: string): Promise<void> {
     const error = await response.json();
     throw new Error(error.message || 'Failed to delete statistics role mapping');
   }
+}
+
+// Clan sync types
+export interface ClanInfo {
+  memberCount: number;
+  maxMembers: number;
+  joinType: string;
+  leaderCount: number;
+}
+
+export interface ClanSyncRequestInfo {
+  abGroupId: string;
+  groupName: string;
+  requesterAbUserId: string;
+  requesterDiscordId: string;
+  status: 'pending' | 'approved' | 'rejected' | 'revoked';
+  discordRoleId?: string;
+  rejectReason?: string;
+  requestedAt: string;
+  decidedAt?: string;
+  decidedBy?: string;
+  clanInfo?: ClanInfo | null;
+}
+
+export interface ClanSyncSummary {
+  total: number;
+  pending: number;
+  approved: number;
+  rejected: number;
+  revoked: number;
+}
+
+export interface ClanSyncResponse {
+  requests: ClanSyncRequestInfo[];
+  summary: ClanSyncSummary;
+  maxSyncedClans: number;
+  budgetRemaining: number;
+}
+
+export async function getClanSync(): Promise<ClanSyncResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/clan-sync`, {
+    credentials: 'include',
+  });
+  if (!response.ok) throw new Error('Failed to fetch clan sync data');
+  return response.json();
+}
+
+export async function approveClanSync(groupId: string): Promise<void> {
+  const response = await fetch(`${getApiBaseUrl()}/clan-sync/${groupId}/approve`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.message || 'Failed to approve sync request');
+  }
+}
+
+export async function rejectClanSync(groupId: string, reason?: string): Promise<void> {
+  const response = await fetch(`${getApiBaseUrl()}/clan-sync/${groupId}/reject`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: reason || '' }),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.message || 'Failed to reject sync request');
+  }
+}
+
+export async function revokeClanSync(groupId: string): Promise<void> {
+  const response = await fetch(`${getApiBaseUrl()}/clan-sync/${groupId}/revoke`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.message || 'Failed to revoke sync');
+  }
+}
+
+export async function updateClanSyncMax(maxSyncedClans: number): Promise<void> {
+  const response = await fetch(`${getApiBaseUrl()}/clan-sync/config`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxSyncedClans }),
+  });
+  if (!response.ok) throw new Error('Failed to update max synced clans');
 }

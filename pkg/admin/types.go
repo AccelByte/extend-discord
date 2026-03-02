@@ -153,18 +153,6 @@ type UpdatePartyConfigRequest struct {
 	VoiceChannelCategory string `json:"voiceChannelCategory"`
 }
 
-// ClanConfigResponse is the response for GET /clan.
-type ClanConfigResponse struct {
-	MaxDiscordSyncedClans      int    `json:"maxDiscordSyncedClans"`
-	AdminNotificationChannelID string `json:"adminNotificationChannelId"`
-}
-
-// UpdateClanConfigRequest is the request for PUT /clan.
-type UpdateClanConfigRequest struct {
-	MaxDiscordSyncedClans      int    `json:"maxDiscordSyncedClans"`
-	AdminNotificationChannelID string `json:"adminNotificationChannelId"`
-}
-
 // GameLaunchConfigResponse is the response for GET /game-launch.
 type GameLaunchConfigResponse struct {
 	LaunchCommands map[string]string `json:"launchCommands"`
@@ -209,4 +197,54 @@ type UpdateStatisticsRoleMappingRequest struct {
 	Threshold    *float64 `json:"threshold,omitempty"`
 	DiscordRoles []string `json:"discordRoles,omitempty"`
 	Enabled      *bool    `json:"enabled,omitempty"`
+}
+
+// ClanSyncResponse is the response for GET /clan-sync.
+type ClanSyncResponse struct {
+	Requests        []ClanSyncRequestInfo `json:"requests"`
+	Summary         ClanSyncSummary       `json:"summary"`
+	MaxSyncedClans  int                   `json:"maxSyncedClans"`
+	BudgetRemaining int                   `json:"budgetRemaining"`
+}
+
+// ClanSyncSummary contains counts by status.
+type ClanSyncSummary struct {
+	Total    int `json:"total"`
+	Pending  int `json:"pending"`
+	Approved int `json:"approved"`
+	Rejected int `json:"rejected"`
+	Revoked  int `json:"revoked"`
+}
+
+// ClanSyncRequestInfo is the API representation of a clan sync request.
+type ClanSyncRequestInfo struct {
+	ABGroupID          string    `json:"abGroupId"`
+	GroupName          string    `json:"groupName"`
+	RequesterABUserID  string    `json:"requesterAbUserId"`
+	RequesterDiscordID string    `json:"requesterDiscordId"`
+	Status             string    `json:"status"`
+	DiscordRoleID      string    `json:"discordRoleId,omitempty"`
+	RejectReason       string    `json:"rejectReason,omitempty"`
+	RequestedAt        string    `json:"requestedAt"`
+	DecidedAt          string    `json:"decidedAt,omitempty"`
+	DecidedBy          string    `json:"decidedBy,omitempty"`
+	ClanInfo           *ClanInfo `json:"clanInfo,omitempty"`
+}
+
+// ClanInfo contains enriched clan data from AGS Group API.
+type ClanInfo struct {
+	MemberCount int    `json:"memberCount"`
+	MaxMembers  int    `json:"maxMembers"`
+	JoinType    string `json:"joinType"`
+	LeaderCount int    `json:"leaderCount"`
+}
+
+// RejectClanSyncRequest is the request body for POST /clan-sync/{groupId}/reject.
+type RejectClanSyncRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// UpdateClanSyncMaxRequest is the request body for PUT /clan-sync/config.
+type UpdateClanSyncMaxRequest struct {
+	MaxSyncedClans int `json:"maxSyncedClans"`
 }

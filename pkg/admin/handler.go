@@ -7,11 +7,12 @@ package admin
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
+	"extend-discord/pkg/ags"
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/discord"
 	"extend-discord/pkg/rolesync"
@@ -22,6 +23,8 @@ type Handler struct {
 	authService   *AuthService
 	configManager *config.Manager
 	discordClient *discord.RoleClient
+	groupClient   *ags.GroupClient
+	iamClient     *ags.IAMClient
 	logger        *slog.Logger
 }
 
@@ -30,12 +33,16 @@ func NewHandler(
 	authService *AuthService,
 	configManager *config.Manager,
 	discordClient *discord.RoleClient,
+	groupClient *ags.GroupClient,
+	iamClient *ags.IAMClient,
 	logger *slog.Logger,
 ) *Handler {
 	return &Handler{
 		authService:   authService,
 		configManager: configManager,
 		discordClient: discordClient,
+		groupClient:   groupClient,
+		iamClient:     iamClient,
 		logger:        logger,
 	}
 }
@@ -658,69 +665,6 @@ func (h *Handler) HandlePartyConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleClanConfig handles /discord/admin/api/clan endpoints.
-func (h *Handler) HandleClanConfig(w http.ResponseWriter, r *http.Request) {
-	user := h.requireAuth(w, r)
-	if user == nil {
-		return
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		h.handleGetClanConfig(w)
-
-	case http.MethodPut:
-		h.handleUpdateClanConfig(w, r)
-
-	default:
-		h.sendError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
-	}
-}
-
-func (h *Handler) handleGetClanConfig(w http.ResponseWriter) {
-	cfg := h.configManager.GetClanConfig()
-	if cfg == nil {
-		cfg = &config.ClanCloudSaveConfig{
-			MaxDiscordSyncedClans: 50,
-		}
-	}
-
-	h.sendJSON(w, http.StatusOK, ClanConfigResponse{
-		MaxDiscordSyncedClans:      cfg.MaxDiscordSyncedClans,
-		AdminNotificationChannelID: cfg.AdminNotificationChannelID,
-	})
-}
-
-func (h *Handler) handleUpdateClanConfig(w http.ResponseWriter, r *http.Request) {
-	var req UpdateClanConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.sendError(w, http.StatusBadRequest, "invalid_json", "Invalid JSON body")
-		return
-	}
-
-	if err := validateClanConfigRequest(req); err != nil {
-		h.sendError(w, http.StatusBadRequest, "invalid_clan_config", err.Error())
-		return
-	}
-
-	adminChannelID := normalizeAdminChannelID(req.AdminNotificationChannelID)
-	cfg := &config.ClanCloudSaveConfig{
-		MaxDiscordSyncedClans:      req.MaxDiscordSyncedClans,
-		AdminNotificationChannelID: adminChannelID,
-	}
-
-	if err := h.configManager.UpdateClanConfig(r.Context(), cfg); err != nil {
-		h.logger.Error("failed to update clan config", "error", err)
-		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save clan config")
-		return
-	}
-
-	h.sendJSON(w, http.StatusOK, ClanConfigResponse{
-		MaxDiscordSyncedClans:      cfg.MaxDiscordSyncedClans,
-		AdminNotificationChannelID: cfg.AdminNotificationChannelID,
-	})
-}
-
 func (h *Handler) handleGetPartyConfig(w http.ResponseWriter) {
 	cfg := h.configManager.GetPartyConfig()
 	response := PartyConfigResponse{}
@@ -771,35 +715,6 @@ func validatePartyConfigRequest(req UpdatePartyConfigRequest) error {
 		return errors.New("voiceChannelCategory is required")
 	}
 	return nil
-}
-
-func validateClanConfigRequest(req UpdateClanConfigRequest) error {
-	const discordRoleHardLimit = 250
-
-	if req.MaxDiscordSyncedClans <= 0 {
-		return errors.New("maxDiscordSyncedClans must be greater than 0")
-	}
-	if req.MaxDiscordSyncedClans > discordRoleHardLimit {
-		return fmt.Errorf("maxDiscordSyncedClans must be less than or equal to %d", discordRoleHardLimit)
-	}
-
-	channelID := normalizeAdminChannelID(req.AdminNotificationChannelID)
-	if channelID != "" {
-		for _, r := range channelID {
-			if r < '0' || r > '9' {
-				return errors.New("adminNotificationChannelId must be a Discord channel ID")
-			}
-		}
-	}
-	return nil
-}
-
-func normalizeAdminChannelID(raw string) string {
-	value := strings.TrimSpace(raw)
-	if strings.HasPrefix(value, "<#") && strings.HasSuffix(value, ">") && len(value) > 3 {
-		value = value[2 : len(value)-1]
-	}
-	return strings.TrimSpace(value)
 }
 
 // HandleGameLaunchConfig handles /discord/admin/api/game-launch endpoints.
@@ -1103,4 +1018,316 @@ func (h *Handler) handleDeleteStatisticsRoleMapping(w http.ResponseWriter, r *ht
 
 	h.logger.Info("statistics role mapping deleted", "id", id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleClanSync handles /discord/admin/api/clan-sync endpoints.
+func (h *Handler) HandleClanSync(w http.ResponseWriter, r *http.Request) {
+	user := h.requireAuth(w, r)
+	if user == nil {
+		return
+	}
+
+	path := r.URL.Path
+
+	switch {
+	case r.Method == http.MethodGet && !strings.Contains(path, "/approve") && !strings.Contains(path, "/reject") && !strings.Contains(path, "/revoke") && !strings.HasSuffix(path, "/config"):
+		h.handleGetClanSync(w, r)
+	case r.Method == http.MethodPut && strings.HasSuffix(path, "/config"):
+		h.handleUpdateClanSyncMax(w, r)
+	case r.Method == http.MethodPost && strings.Contains(path, "/approve"):
+		h.handleApproveClanSync(w, r, path, user)
+	case r.Method == http.MethodPost && strings.Contains(path, "/reject"):
+		h.handleRejectClanSync(w, r, path, user)
+	case r.Method == http.MethodPost && strings.Contains(path, "/revoke"):
+		h.handleRevokeClanSync(w, r, path, user)
+	default:
+		h.sendError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+	}
+}
+
+func (h *Handler) handleGetClanSync(w http.ResponseWriter, r *http.Request) {
+	cfg := h.configManager.GetClanSyncConfig()
+	if cfg == nil {
+		cfg = &config.ClanSyncCloudSaveConfig{MaxSyncedClans: 50}
+	}
+
+	requests := make([]ClanSyncRequestInfo, 0, len(cfg.Requests))
+	summary := ClanSyncSummary{Total: len(cfg.Requests)}
+
+	for _, req := range cfg.Requests {
+		info := ClanSyncRequestInfo{
+			ABGroupID:          req.ABGroupID,
+			GroupName:          req.GroupName,
+			RequesterABUserID:  req.RequesterABUserID,
+			RequesterDiscordID: req.RequesterDiscordID,
+			Status:             req.Status,
+			DiscordRoleID:      req.DiscordRoleID,
+			RejectReason:       req.RejectReason,
+			RequestedAt:        req.RequestedAt,
+			DecidedAt:          req.DecidedAt,
+			DecidedBy:          req.DecidedBy,
+		}
+
+		// Enrich with clan info for pending/approved requests
+		if (req.Status == "pending" || req.Status == "approved") && h.groupClient != nil {
+			group, err := h.groupClient.GetGroupByID(r.Context(), req.ABGroupID)
+			if err == nil && group != nil {
+				clanInfo := &ClanInfo{
+					MemberCount: len(group.GroupMembers),
+				}
+				if group.GroupMaxMember != nil {
+					clanInfo.MaxMembers = int(*group.GroupMaxMember)
+				}
+				if group.GroupType != nil {
+					clanInfo.JoinType = *group.GroupType
+				}
+				info.ClanInfo = clanInfo
+			}
+		}
+
+		switch req.Status {
+		case "pending":
+			summary.Pending++
+		case "approved":
+			summary.Approved++
+		case "rejected":
+			summary.Rejected++
+		case "revoked":
+			summary.Revoked++
+		}
+
+		requests = append(requests, info)
+	}
+
+	h.sendJSON(w, http.StatusOK, ClanSyncResponse{
+		Requests:        requests,
+		Summary:         summary,
+		MaxSyncedClans:  cfg.MaxSyncedClans,
+		BudgetRemaining: cfg.MaxSyncedClans - summary.Approved,
+	})
+}
+
+func (h *Handler) handleApproveClanSync(w http.ResponseWriter, r *http.Request, path string, user *User) {
+	groupID := h.extractGroupIDFromPath(path, "/approve")
+	if groupID == "" {
+		h.sendError(w, http.StatusBadRequest, "missing_group_id", "Group ID is required")
+		return
+	}
+
+	cfg := h.configManager.GetClanSyncConfig()
+	if cfg == nil {
+		h.sendError(w, http.StatusNotFound, "not_found", "No sync requests found")
+		return
+	}
+
+	// Find the pending request
+	found := false
+	for i, req := range cfg.Requests {
+		if req.ABGroupID == groupID {
+			if req.Status != "pending" {
+				h.sendError(w, http.StatusConflict, "not_pending", "Request is not in pending status")
+				return
+			}
+
+			guildID := h.configManager.GetGuildID()
+
+			// Create Discord role
+			roleName := "Clan \u00b7 " + req.GroupName
+			role, err := h.discordClient.CreateGuildRole(r.Context(), guildID, roleName, 0)
+			if err != nil {
+				h.logger.Error("failed to create clan role", "error", err, "group_id", groupID)
+				h.sendError(w, http.StatusInternalServerError, "role_creation_failed", "Failed to create Discord role")
+				return
+			}
+
+			// Assign role to all linked clan members (best effort)
+			if h.groupClient != nil && h.iamClient != nil {
+				memberIDs, listErr := h.groupClient.ListGroupMemberUserIDs(r.Context(), groupID)
+				if listErr != nil {
+					h.logger.Warn("failed to list group members for role assignment", "error", listErr, "group_id", groupID)
+				} else {
+					for _, agsUserID := range memberIDs {
+						discordID, lookupErr := h.iamClient.GetUserDiscordID(r.Context(), agsUserID)
+						if lookupErr != nil || discordID == "" {
+							h.logger.Debug("skipping role assignment: user not linked to Discord", "ags_user_id", agsUserID)
+							continue
+						}
+						if addErr := h.discordClient.AddMemberRole(r.Context(), guildID, discordID, role.ID); addErr != nil {
+							h.logger.Warn("failed to assign clan role to member", "error", addErr, "discord_id", discordID, "role_id", role.ID)
+						}
+					}
+				}
+			}
+
+			// Update request
+			cfg.Requests[i].Status = "approved"
+			cfg.Requests[i].DiscordRoleID = role.ID
+			cfg.Requests[i].DecidedAt = time.Now().UTC().Format(time.RFC3339)
+			cfg.Requests[i].DecidedBy = user.UserID
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		h.sendError(w, http.StatusNotFound, "not_found", "Sync request not found")
+		return
+	}
+
+	if err := h.configManager.UpdateClanSyncConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update clan sync config", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, map[string]string{"status": "approved"})
+}
+
+func (h *Handler) handleRejectClanSync(w http.ResponseWriter, r *http.Request, path string, user *User) {
+	groupID := h.extractGroupIDFromPath(path, "/reject")
+	if groupID == "" {
+		h.sendError(w, http.StatusBadRequest, "missing_group_id", "Group ID is required")
+		return
+	}
+
+	var req RejectClanSyncRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		// Reason is optional, so ignore decode errors
+		req.Reason = ""
+	}
+
+	cfg := h.configManager.GetClanSyncConfig()
+	if cfg == nil {
+		h.sendError(w, http.StatusNotFound, "not_found", "No sync requests found")
+		return
+	}
+
+	found := false
+	for i, syncReq := range cfg.Requests {
+		if syncReq.ABGroupID == groupID {
+			if syncReq.Status != "pending" {
+				h.sendError(w, http.StatusConflict, "not_pending", "Request is not in pending status")
+				return
+			}
+
+			cfg.Requests[i].Status = "rejected"
+			cfg.Requests[i].RejectReason = req.Reason
+			cfg.Requests[i].DecidedAt = time.Now().UTC().Format(time.RFC3339)
+			cfg.Requests[i].DecidedBy = user.UserID
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		h.sendError(w, http.StatusNotFound, "not_found", "Sync request not found")
+		return
+	}
+
+	if err := h.configManager.UpdateClanSyncConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update clan sync config", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
+}
+
+func (h *Handler) handleRevokeClanSync(w http.ResponseWriter, r *http.Request, path string, user *User) {
+	groupID := h.extractGroupIDFromPath(path, "/revoke")
+	if groupID == "" {
+		h.sendError(w, http.StatusBadRequest, "missing_group_id", "Group ID is required")
+		return
+	}
+
+	cfg := h.configManager.GetClanSyncConfig()
+	if cfg == nil {
+		h.sendError(w, http.StatusNotFound, "not_found", "No sync requests found")
+		return
+	}
+
+	found := false
+	for i, req := range cfg.Requests {
+		if req.ABGroupID == groupID {
+			if req.Status != "approved" {
+				h.sendError(w, http.StatusConflict, "not_approved", "Request is not in approved status")
+				return
+			}
+
+			// Delete the Discord role
+			guildID := h.configManager.GetGuildID()
+			if req.DiscordRoleID != "" && h.discordClient != nil {
+				h.logger.Info("deleting clan Discord role", "role_id", req.DiscordRoleID, "guild_id", guildID, "group_id", groupID)
+				if err := h.discordClient.DeleteGuildRole(r.Context(), guildID, req.DiscordRoleID); err != nil {
+					h.logger.Error("failed to delete clan role", "error", err, "role_id", req.DiscordRoleID)
+					// Continue with revocation even if role deletion fails —
+					// the role may have been manually deleted already.
+				}
+			} else {
+				h.logger.Warn("skipping role deletion: no role ID or Discord client", "discord_role_id", req.DiscordRoleID, "group_id", groupID)
+			}
+
+			cfg.Requests[i].Status = "revoked"
+			cfg.Requests[i].DiscordRoleID = ""
+			cfg.Requests[i].DecidedAt = time.Now().UTC().Format(time.RFC3339)
+			cfg.Requests[i].DecidedBy = user.UserID
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		h.sendError(w, http.StatusNotFound, "not_found", "Sync request not found")
+		return
+	}
+
+	if err := h.configManager.UpdateClanSyncConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update clan sync config", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+}
+
+func (h *Handler) handleUpdateClanSyncMax(w http.ResponseWriter, r *http.Request) {
+	var req UpdateClanSyncMaxRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid_json", "Invalid JSON body")
+		return
+	}
+
+	if req.MaxSyncedClans < 1 {
+		h.sendError(w, http.StatusBadRequest, "invalid_max", "maxSyncedClans must be at least 1")
+		return
+	}
+
+	cfg := h.configManager.GetClanSyncConfig()
+	if cfg == nil {
+		cfg = &config.ClanSyncCloudSaveConfig{}
+	}
+	cfg.MaxSyncedClans = req.MaxSyncedClans
+
+	if err := h.configManager.UpdateClanSyncConfig(r.Context(), cfg); err != nil {
+		h.logger.Error("failed to update clan sync max", "error", err)
+		h.sendError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
+		return
+	}
+
+	h.sendJSON(w, http.StatusOK, map[string]int{"maxSyncedClans": req.MaxSyncedClans})
+}
+
+func (h *Handler) extractGroupIDFromPath(path, action string) string {
+	// Path format: .../clan-sync/{groupId}/approve (or /reject or /revoke)
+	idx := strings.Index(path, "/clan-sync/")
+	if idx == -1 {
+		return ""
+	}
+	rest := path[idx+len("/clan-sync/"):]
+	actionIdx := strings.Index(rest, action)
+	if actionIdx == -1 {
+		return ""
+	}
+	groupID := strings.TrimSuffix(rest[:actionIdx], "/")
+	return groupID
 }

@@ -68,6 +68,51 @@ func (c *CloudSaveClient) SaveConfig(ctx context.Context, config *CloudSaveConfi
 	return err
 }
 
+func (c *CloudSaveClient) GetClanSyncConfig(ctx context.Context) (*ClanSyncCloudSaveConfig, error) {
+	input := &admin_game_record.AdminGetGameRecordHandlerV1Params{
+		Key:       ClanSyncRecordKey,
+		Namespace: c.namespace,
+		Context:   ctx,
+	}
+
+	response, err := c.service.AdminGetGameRecordHandlerV1Short(input)
+	if err != nil {
+		errStr := err.Error()
+		if contains404(errStr) {
+			return nil, ErrConfigNotFound
+		}
+		return nil, err
+	}
+
+	valueJSON, err := json.Marshal(response.Value)
+	if err != nil {
+		return nil, err
+	}
+
+	var config ClanSyncCloudSaveConfig
+	if err := json.Unmarshal(valueJSON, &config); err != nil {
+		return nil, err
+	}
+
+	return &config, nil
+}
+
+func (c *CloudSaveClient) SaveClanSyncConfig(ctx context.Context, config *ClanSyncCloudSaveConfig) error {
+	config.Meta = &RecordMeta{SetBy: SetByServer}
+
+	// Use PUT (full replace) instead of POST (JSON merge) to avoid
+	// duplicate entries in the requests array from merge semantics.
+	input := &admin_game_record.AdminPutGameRecordHandlerV1Params{
+		Body:      config,
+		Key:       ClanSyncRecordKey,
+		Namespace: c.namespace,
+		Context:   ctx,
+	}
+
+	_, err := c.service.AdminPutGameRecordHandlerV1Short(input)
+	return err
+}
+
 func contains404(errStr string) bool {
 	return len(errStr) >= 3 && (errStr[:3] == "404" ||
 		(len(errStr) > 10 && (errStr[0:10] == "404 (body:" || containsSubstring(errStr, "404") || containsSubstring(errStr, "not found"))))

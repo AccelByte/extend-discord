@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"extend-discord/pkg/admin"
 	"extend-discord/pkg/ags"
-	"extend-discord/pkg/clan"
 	"extend-discord/pkg/config"
 	"extend-discord/pkg/discord"
 	"extend-discord/pkg/leaderboard"
@@ -250,9 +249,13 @@ func main() {
 	ts.RegisterScheduledTaskHandlerServer(s, taskSchedulerHandler)
 	logger.Info("Task scheduler service registered")
 
+	// Initialize AGS Group client for clan sync
+	groupClient := ags.NewGroupClient(tokenRepo, configRepo)
+	logger.Info("AGS Group client initialized for clan sync")
+
 	// Initialize admin handler
 	adminAuthService := admin.NewAuthService(tokenRepo, configRepo)
-	adminHandler := admin.NewHandler(adminAuthService, configManager, roleClient, logger)
+	adminHandler := admin.NewHandler(adminAuthService, configManager, roleClient, groupClient, iamClient, logger)
 	logger.Info("Admin handler initialized", "auth_disabled", adminAuthService.IsAuthDisabled())
 
 	// Initialize Discord interactions handler (optional based on env var)
@@ -299,32 +302,6 @@ func main() {
 		discordHandler.SetUserTokenProvider(userTokenProvider)
 		logger.Info("User token provider initialized")
 
-		groupClient := ags.NewGroupClient(tokenRepo, configRepo)
-		clanStore, clanStoreErr := clan.NewCloudSaveStore(&adminGameRecordService, namespace)
-		if clanStoreErr != nil {
-			logger.Error("failed to initialize clan cloudsave store", "error", clanStoreErr)
-			os.Exit(1)
-		}
-		clanCache := clan.NewWhitelistCache(clanStore)
-		if err = clanCache.Load(ctx); err != nil {
-			logger.Error("failed to load clan whitelist cache", "error", err)
-			os.Exit(1)
-		}
-		clanService := clan.NewService(
-			clanStore,
-			clanCache,
-			groupClient,
-			iamClient,
-			roleClient,
-			&clanDiscordMessenger{client: roleClient},
-			configManager.GetClanConfig,
-			guildID,
-			logger,
-		)
-		clanService.StartCacheRefreshLoop(ctx, 5*time.Minute)
-		discordHandler.SetClanService(clanService)
-		logger.Info("Discord clan sync handler initialized")
-
 		// Initialize leaderboard and statistics clients for /rank command
 		leaderboardClient := ags.NewLeaderboardClient(tokenRepo, configRepo)
 		statisticsClient := ags.NewStatisticsClient(tokenRepo, configRepo)
@@ -344,6 +321,10 @@ func main() {
 		}
 		discordHandler.SetPartyCache(cacheStore)
 		logger.Info("Discord create-party command handler initialized")
+
+		// Initialize clan sync command handler
+		discordHandler.SetClanSyncService(configManager.GetClanSyncConfig, configManager.UpdateClanSyncConfig, groupClient)
+		logger.Info("Discord clan sync command handler initialized")
 
 		// Set game launch config getter
 		discordHandler.SetGameLaunchConfigGetter(configManager.GetGameLaunchConfig)
@@ -471,18 +452,6 @@ func main() {
 	defer stop()
 	<-ctx.Done()
 	logger.Info("signal received")
-}
-
-type clanDiscordMessenger struct {
-	client *discord.RoleClient
-}
-
-func (m *clanDiscordMessenger) CreateDMChannel(ctx context.Context, userID string) (string, error) {
-	return m.client.CreateDMChannel(ctx, userID)
-}
-
-func (m *clanDiscordMessenger) SendMessage(ctx context.Context, channelID string, content string) error {
-	return m.client.SendMessage(ctx, channelID, content, nil)
 }
 
 func newGRPCGatewayHTTPServer(
@@ -629,11 +598,6 @@ func newGRPCGatewayHTTPServer(
 		mux.HandleFunc(adminPartyPath, adminHandler.HandlePartyConfig)
 		logger.Info("registered admin party config endpoint", "path", adminPartyPath)
 
-		// Clan config endpoint
-		adminClanPath := fmt.Sprintf("%s/admin/api/clan", basePath)
-		mux.HandleFunc(adminClanPath, adminHandler.HandleClanConfig)
-		logger.Info("registered admin clan config endpoint", "path", adminClanPath)
-
 		// Game launch config endpoint
 		adminGameLaunchPath := fmt.Sprintf("%s/admin/api/game-launch", basePath)
 		mux.HandleFunc(adminGameLaunchPath, adminHandler.HandleGameLaunchConfig)
@@ -644,6 +608,12 @@ func newGRPCGatewayHTTPServer(
 		mux.HandleFunc(adminStatsRoleMappingsPath, adminHandler.HandleStatisticsRoleMappings)
 		mux.HandleFunc(adminStatsRoleMappingsPath+"/", adminHandler.HandleStatisticsRoleMappings)
 		logger.Info("registered admin statistics role mappings endpoint", "path", adminStatsRoleMappingsPath)
+
+		// Clan sync endpoints
+		adminClanSyncPath := fmt.Sprintf("%s/admin/api/clan-sync", basePath)
+		mux.HandleFunc(adminClanSyncPath, adminHandler.HandleClanSync)
+		mux.HandleFunc(adminClanSyncPath+"/", adminHandler.HandleClanSync)
+		logger.Info("registered admin clan sync endpoint", "path", adminClanSyncPath)
 
 		// Serve admin SPA for /discord/admin/* routes
 		adminPath := fmt.Sprintf("%s/admin/", basePath)

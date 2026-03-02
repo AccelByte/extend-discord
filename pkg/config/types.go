@@ -12,6 +12,7 @@ import (
 
 const (
 	GameRecordKey          = "extend-discord-config"
+	ClanSyncRecordKey      = "extend-discord-clan-sync"
 	ConfigVersion          = 1
 	DefaultRefreshInterval = 5 * time.Minute
 )
@@ -24,9 +25,8 @@ type CloudSaveConfig struct {
 	LeaderboardPost *LeaderboardPostConfig     `json:"leaderboardPost,omitempty"`
 	Match           *MatchCloudSaveConfig      `json:"match,omitempty"`
 	GameLaunch      *GameLaunchCloudSaveConfig `json:"gameLaunch,omitempty"`
-	Party           *PartyCloudSaveConfig      `json:"party,omitempty"`
-	Clan            *ClanCloudSaveConfig       `json:"clan,omitempty"`
-	Meta            *RecordMeta                `json:"__META,omitempty"`
+	Party *PartyCloudSaveConfig `json:"party,omitempty"`
+	Meta  *RecordMeta           `json:"__META,omitempty"`
 }
 
 type RecordMeta struct {
@@ -82,14 +82,6 @@ type PartyCloudSaveConfig struct {
 	VoiceChannelCategory string `json:"voice_channel_category"`
 }
 
-// ClanCloudSaveConfig contains configuration for clan Discord sync budgeting and notifications.
-type ClanCloudSaveConfig struct {
-	// MaxDiscordSyncedClans is the max number of clans that can have active Discord role sync.
-	MaxDiscordSyncedClans int `json:"max_discord_synced_clans"`
-	// AdminNotificationChannelID is where pending sync requests are posted.
-	AdminNotificationChannelID string `json:"admin_notification_channel_id,omitempty"`
-}
-
 // GameLaunchCloudSaveConfig contains configuration for the Launch Game button.
 type GameLaunchCloudSaveConfig struct {
 	// LaunchCommands is a map of launch keys to URL/protocols.
@@ -97,4 +89,26 @@ type GameLaunchCloudSaveConfig struct {
 	LaunchCommands map[string]string `json:"launch_commands"`
 	// Enabled controls whether the Launch Game button is shown.
 	Enabled bool `json:"enabled"`
+}
+
+// ClanSyncCloudSaveConfig contains the clan Discord sync approval state.
+// Stored in a separate CloudSave key: extend-discord-clan-sync
+type ClanSyncCloudSaveConfig struct {
+	MaxSyncedClans int               `json:"max_synced_clans"`
+	Requests       []ClanSyncRequest `json:"requests"`
+	Meta           *RecordMeta       `json:"__META,omitempty"`
+}
+
+// ClanSyncRequest represents a single clan sync request.
+type ClanSyncRequest struct {
+	ABGroupID          string `json:"ab_group_id"`
+	GroupName          string `json:"group_name"`
+	RequesterABUserID  string `json:"requester_ab_user_id"`
+	RequesterDiscordID string `json:"requester_discord_id"`
+	Status             string `json:"status"` // pending, approved, rejected, revoked
+	DiscordRoleID      string `json:"discord_role_id,omitempty"`
+	RejectReason       string `json:"reject_reason,omitempty"`
+	RequestedAt        string `json:"requested_at"`
+	DecidedAt          string `json:"decided_at,omitempty"`
+	DecidedBy          string `json:"decided_by,omitempty"`
 }
