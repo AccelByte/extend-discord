@@ -80,6 +80,8 @@ type PartyCloudSaveConfig struct {
 	SessionTemplateName string `json:"session_template_name"`
 	// VoiceChannelCategory is the Discord category ID or name for party voice channels.
 	VoiceChannelCategory string `json:"voice_channel_category"`
+	// CleanupIntervalSeconds is how often (in seconds) the party validator runs. Default 30s when 0.
+	CleanupIntervalSeconds int `json:"cleanup_interval_seconds"`
 }
 
 // GameLaunchCloudSaveConfig contains configuration for the Launch Game button.

@@ -672,6 +672,7 @@ func (h *Handler) handleGetPartyConfig(w http.ResponseWriter) {
 		response.Enabled = cfg.Enabled
 		response.SessionTemplateName = cfg.SessionTemplateName
 		response.VoiceChannelCategory = cfg.VoiceChannelCategory
+		response.CleanupIntervalSeconds = cfg.CleanupIntervalSeconds
 	}
 
 	h.sendJSON(w, http.StatusOK, response)
@@ -689,9 +690,10 @@ func (h *Handler) handleUpdatePartyConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	cfg := &config.PartyCloudSaveConfig{
-		Enabled:              req.Enabled,
-		SessionTemplateName:  strings.TrimSpace(req.SessionTemplateName),
-		VoiceChannelCategory: strings.TrimSpace(req.VoiceChannelCategory),
+		Enabled:                req.Enabled,
+		SessionTemplateName:    strings.TrimSpace(req.SessionTemplateName),
+		VoiceChannelCategory:   strings.TrimSpace(req.VoiceChannelCategory),
+		CleanupIntervalSeconds: req.CleanupIntervalSeconds,
 	}
 
 	if err := h.configManager.UpdatePartyConfig(r.Context(), cfg); err != nil {
@@ -701,9 +703,10 @@ func (h *Handler) handleUpdatePartyConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	h.sendJSON(w, http.StatusOK, PartyConfigResponse{
-		Enabled:              cfg.Enabled,
-		SessionTemplateName:  cfg.SessionTemplateName,
-		VoiceChannelCategory: cfg.VoiceChannelCategory,
+		Enabled:                cfg.Enabled,
+		SessionTemplateName:    cfg.SessionTemplateName,
+		VoiceChannelCategory:   cfg.VoiceChannelCategory,
+		CleanupIntervalSeconds: cfg.CleanupIntervalSeconds,
 	})
 }
 
@@ -713,6 +716,9 @@ func validatePartyConfigRequest(req UpdatePartyConfigRequest) error {
 	}
 	if strings.TrimSpace(req.VoiceChannelCategory) == "" {
 		return errors.New("voiceChannelCategory is required")
+	}
+	if req.CleanupIntervalSeconds != 0 && req.CleanupIntervalSeconds < 10 {
+		return errors.New("cleanupIntervalSeconds must be at least 10 (or 0 for default)")
 	}
 	return nil
 }

@@ -22,6 +22,7 @@ import (
 
 	"extend-discord/pkg/ags"
 	"extend-discord/pkg/config"
+	"extend-discord/pkg/partycache"
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/usertoken"
 	"extend-discord/pkg/workflow"
@@ -71,8 +72,10 @@ type PartySessionOps interface {
 
 // PartyCache stores/retrieves party metadata used across command flows and restarts.
 type PartyCache interface {
-	SetPartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) error
+	SetPartyMetadata(ctx context.Context, partyID, voiceChannelID, leaderDiscordID string) error
 	GetPartyVoiceChannelID(ctx context.Context, partyID string) (string, error)
+	GetAllParties(ctx context.Context) ([]partycache.PartyEntry, error)
+	ReplaceAllParties(ctx context.Context, parties []partycache.PartyEntry) error
 }
 
 // NewHandler creates a new Discord interaction handler.
@@ -377,36 +380,46 @@ func (h *Handler) handleSyncRoleCommand(ctx context.Context, w http.ResponseWrit
 		return
 	}
 
-	user, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", discordUserID)
-	if err != nil {
-		h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", discordUserID)
-		h.sendEphemeralResponse(w, "Could not find a linked game account. Please link your account first.")
-		return
-	}
-	if user == nil || user.UserID == nil || *user.UserID == "" {
-		h.logger.Error("linked user missing user ID", "discord_id", discordUserID)
-		h.sendEphemeralResponse(w, "Could not find a linked game account. Please link your account first.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	result, err := h.roleSync.SyncUserRoles(ctx, *user.UserID, discordUserID)
-	if err != nil {
-		h.logger.Error("role sync failed", "error", err, "user_id", user.UserID, "discord_id", discordUserID)
-		h.sendEphemeralResponse(w, "Role sync failed. Please try again later.")
-		return
-	}
+	appID := interaction.ApplicationID
+	token := interaction.Token
 
-	if len(result.Added) == 0 && len(result.Removed) == 0 {
-		h.sendEphemeralResponse(w, "Your roles are already in sync.")
-		return
-	}
+	go func() {
+		bgCtx := context.Background()
 
-	message := "Roles synced successfully."
-	if len(result.Added) > 0 || len(result.Removed) > 0 {
-		message = "Roles synced. Added: " + intToString(len(result.Added)) + ", Removed: " + intToString(len(result.Removed)) + "."
-	}
+		user, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", discordUserID)
+		if err != nil {
+			h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", discordUserID)
+			h.editDeferredResponse(appID, token, "Could not find a linked game account. Please link your account first.")
+			return
+		}
+		if user == nil || user.UserID == nil || *user.UserID == "" {
+			h.logger.Error("linked user missing user ID", "discord_id", discordUserID)
+			h.editDeferredResponse(appID, token, "Could not find a linked game account. Please link your account first.")
+			return
+		}
 
-	h.sendEphemeralResponse(w, message)
+		result, err := h.roleSync.SyncUserRoles(bgCtx, *user.UserID, discordUserID)
+		if err != nil {
+			h.logger.Error("role sync failed", "error", err, "user_id", user.UserID, "discord_id", discordUserID)
+			h.editDeferredResponse(appID, token, "Role sync failed. Please try again later.")
+			return
+		}
+
+		if len(result.Added) == 0 && len(result.Removed) == 0 {
+			h.editDeferredResponse(appID, token, "Your roles are already in sync.")
+			return
+		}
+
+		message := "Roles synced successfully."
+		if len(result.Added) > 0 || len(result.Removed) > 0 {
+			message = "Roles synced. Added: " + intToString(len(result.Added)) + ", Removed: " + intToString(len(result.Removed)) + "."
+		}
+
+		h.editDeferredResponse(appID, token, message)
+	}()
 }
 
 // handleVersusCommand handles the /versus slash command.
@@ -449,29 +462,41 @@ func (h *Handler) handleVersusCommand(ctx context.Context, w http.ResponseWriter
 		return
 	}
 
-	// Validate both users have linked AGS accounts
-	inviterUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", inviterID)
-	if err != nil || inviterUser == nil || inviterUser.UserID == nil || *inviterUser.UserID == "" {
-		h.logger.Error("inviter not linked", "error", err, "discord_id", inviterID)
-		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	opponentUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", opponentID)
-	if err != nil || opponentUser == nil || opponentUser.UserID == nil || *opponentUser.UserID == "" {
-		h.logger.Error("opponent not linked", "error", err, "discord_id", opponentID)
-		h.sendEphemeralResponse(w, "Your opponent's account is not linked. They need to use /link first.")
-		return
-	}
-
-	// Respond with a public message so others can see the challenge
-	h.sendTextResponse(w, fmt.Sprintf("<@%s> challenged <@%s> to a 1v1 match!", inviterID, opponentID))
-
-	// Send DM to opponent asynchronously, encoding the channel ID for public follow-up
+	appID := interaction.ApplicationID
+	token := interaction.Token
 	channelID := interaction.ChannelID
+
 	go func() {
-		dmCtx := context.Background()
-		if err := h.sendVersusChallengeDM(dmCtx, inviterID, opponentID, channelID); err != nil {
+		bgCtx := context.Background()
+
+		// Validate both users have linked AGS accounts
+		inviterUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", inviterID)
+		if err != nil || inviterUser == nil || inviterUser.UserID == nil || *inviterUser.UserID == "" {
+			h.logger.Error("inviter not linked", "error", err, "discord_id", inviterID)
+			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			return
+		}
+
+		opponentUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", opponentID)
+		if err != nil || opponentUser == nil || opponentUser.UserID == nil || *opponentUser.UserID == "" {
+			h.logger.Error("opponent not linked", "error", err, "discord_id", opponentID)
+			h.editDeferredResponse(appID, token, "Your opponent's account is not linked. They need to use /link first.")
+			return
+		}
+
+		// Post public challenge message to the channel
+		challengeMsg := fmt.Sprintf("<@%s> challenged <@%s> to a 1v1 match!", inviterID, opponentID)
+		if err := h.discordClient.SendMessage(bgCtx, channelID, challengeMsg, nil); err != nil {
+			h.logger.Error("failed to send challenge message to channel", "error", err, "channel", channelID)
+		}
+
+		h.editDeferredResponse(appID, token, fmt.Sprintf("Challenge sent to <@%s>!", opponentID))
+
+		// Send DM to opponent asynchronously
+		if err := h.sendVersusChallengeDM(bgCtx, inviterID, opponentID, channelID); err != nil {
 			h.logger.Error("failed to send versus challenge DM",
 				"error", err,
 				"inviter", inviterID,
@@ -598,48 +623,54 @@ func (h *Handler) handleVersusAccept(ctx context.Context, w http.ResponseWriter,
 		return
 	}
 
-	// Look up both users' AGS IDs
-	inviterUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", inviterID)
-	if err != nil || inviterUser == nil || inviterUser.UserID == nil {
-		h.logger.Error("failed to resolve inviter AGS user", "error", err)
-		h.sendComponentUpdateResponse(w, "Failed to resolve the challenger's game account.", nil)
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredUpdateResponse(w)
 
-	invitedUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", invitedID)
-	if err != nil || invitedUser == nil || invitedUser.UserID == nil {
-		h.logger.Error("failed to resolve invited AGS user", "error", err)
-		h.sendComponentUpdateResponse(w, "Failed to resolve your game account.", nil)
-		return
-	}
+	appID := interaction.ApplicationID
+	token := interaction.Token
 
-	// Create AGS game session
-	sessionResp, err := h.sessionClient.CreateVersusSession(ctx, matchConfig.VersusConfigurationName, []string{*inviterUser.UserID, *invitedUser.UserID})
-	if err != nil {
-		h.logger.Error("failed to create versus session", "error", err)
-		h.sendComponentUpdateResponse(w, "Failed to create the match session. Please try again later.", nil)
-		return
-	}
-
-	h.logger.Info("versus session created",
-		"session_id", sessionResp.ID,
-		"inviter", inviterID,
-		"invited", invitedID,
-	)
-
-	// Update the DM message: show confirmation with disabled buttons and optionally Launch Game button
-	dmText := fmt.Sprintf("<@%s> challenged you to a 1v1 match! — **Accepted**", inviterID)
-	updatedComponents := disabledVersusButtons(customID)
-	// Add Launch Game buttons if enabled
-	if launchComponents := h.launchGameComponents(); len(launchComponents) > 0 {
-		updatedComponents = append(updatedComponents, launchComponents...)
-	}
-	h.sendComponentUpdateResponse(w, dmText, updatedComponents)
-
-	// Post the result to the guild channel and notify inviter via DM with Launch Game button
 	go func() {
 		bgCtx := context.Background()
 
+		// Look up both users' AGS IDs
+		inviterUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", inviterID)
+		if err != nil || inviterUser == nil || inviterUser.UserID == nil {
+			h.logger.Error("failed to resolve inviter AGS user", "error", err)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to resolve the challenger's game account.", nil)
+			return
+		}
+
+		invitedUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", invitedID)
+		if err != nil || invitedUser == nil || invitedUser.UserID == nil {
+			h.logger.Error("failed to resolve invited AGS user", "error", err)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to resolve your game account.", nil)
+			return
+		}
+
+		// Create AGS game session
+		sessionResp, err := h.sessionClient.CreateVersusSession(bgCtx, matchConfig.VersusConfigurationName, []string{*inviterUser.UserID, *invitedUser.UserID})
+		if err != nil {
+			h.logger.Error("failed to create versus session", "error", err)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to create the match session. Please try again later.", nil)
+			return
+		}
+
+		h.logger.Info("versus session created",
+			"session_id", sessionResp.ID,
+			"inviter", inviterID,
+			"invited", invitedID,
+		)
+
+		// Update the DM message: show confirmation with disabled buttons and optionally Launch Game button
+		dmText := fmt.Sprintf("<@%s> challenged you to a 1v1 match! — **Accepted**", inviterID)
+		updatedComponents := disabledVersusButtons(customID)
+		// Add Launch Game buttons if enabled
+		if launchComponents := h.launchGameComponents(); len(launchComponents) > 0 {
+			updatedComponents = append(updatedComponents, launchComponents...)
+		}
+		h.editDeferredResponseWithComponents(appID, token, dmText, updatedComponents)
+
+		// Post the result to the guild channel and notify inviter via DM with Launch Game button
 		channelMsg := fmt.Sprintf("<@%s> accepted the 1v1 challenge from <@%s>! Match created — open your game to join.", invitedID, inviterID)
 		if err := h.discordClient.SendMessage(bgCtx, guildChannelID, channelMsg, nil); err != nil {
 			h.logger.Error("failed to post accept to guild channel", "error", err, "channel", guildChannelID)
@@ -712,55 +743,62 @@ func (h *Handler) handlePartyAccept(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
-	clickerUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", clickerID)
-	if err != nil || clickerUser == nil || clickerUser.UserID == nil {
-		h.logger.Error("failed to resolve party accepter AGS user", "error", err)
-		h.sendComponentUpdateResponse(w, "Failed to resolve your game account. Make sure you've used /link.", nil)
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredUpdateResponse(w)
 
-	if h.userTokenProvider == nil {
-		h.logger.Error("user token provider not configured")
-		h.sendComponentUpdateResponse(w, "User token provider is not configured. Please contact an administrator.", nil)
-		return
-	}
-
-	voiceChannelID = normalizeVoiceChannelID(voiceChannelID)
-	if voiceChannelID == "" {
-		voiceChannelID = h.resolvePartyVoiceChannelID(ctx, partyID)
-	}
-
-	accessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, *clickerUser.UserID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendPartyOAuthBootstrapResponse(w, clickerID, partyID, joinCode, guildID, voiceChannelID)
-			return
-		}
-		h.logger.Error("failed to get user access token for party join", "error", err, "ags_id", *clickerUser.UserID)
-		h.sendComponentUpdateResponse(w, "Failed to authorize your account. Please try again.", nil)
-		return
-	}
-
-	if _, err = h.sessionClient.JoinPartyByCodeAsUser(ctx, joinCode, accessToken); err != nil {
-		h.logger.Error("failed to join party by code", "error", err, "party_id", partyID)
-		h.sendComponentUpdateResponse(w, "Failed to join the party. It may no longer be available.", nil)
-		return
-	}
-
-	h.logger.Info("user joined party",
-		"party_id", partyID,
-		"discord_id", clickerID,
-		"ags_id", *clickerUser.UserID,
-	)
-
-	successMessage := "You joined the party!"
-	if voiceChannelID != "" {
-		successMessage = fmt.Sprintf("You joined the party! Join voice: <#%s>", voiceChannelID)
-	}
-	h.sendComponentUpdateResponse(w, successMessage, disabledPartyButtons(customID))
+	appID := interaction.ApplicationID
+	token := interaction.Token
 
 	go func() {
 		bgCtx := context.Background()
+
+		clickerUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", clickerID)
+		if err != nil || clickerUser == nil || clickerUser.UserID == nil {
+			h.logger.Error("failed to resolve party accepter AGS user", "error", err)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to resolve your game account. Make sure you've used /link.", nil)
+			return
+		}
+
+		if h.userTokenProvider == nil {
+			h.logger.Error("user token provider not configured")
+			h.editDeferredResponseWithComponents(appID, token, "User token provider is not configured. Please contact an administrator.", nil)
+			return
+		}
+
+		voiceChannelID = normalizeVoiceChannelID(voiceChannelID)
+		if voiceChannelID == "" {
+			voiceChannelID = h.resolvePartyVoiceChannelID(bgCtx, partyID)
+		}
+
+		accessToken, err := h.userTokenProvider.GetAccessTokenForUser(bgCtx, *clickerUser.UserID)
+		if err != nil {
+			if errors.Is(err, usertoken.ErrUserAuthRequired) {
+				h.editDeferredPartyOAuthBootstrapResponse(appID, token, clickerID, partyID, joinCode, guildID, voiceChannelID)
+				return
+			}
+			h.logger.Error("failed to get user access token for party join", "error", err, "ags_id", *clickerUser.UserID)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to authorize your account. Please try again.", nil)
+			return
+		}
+
+		if _, err = h.sessionClient.JoinPartyByCodeAsUser(bgCtx, joinCode, accessToken); err != nil {
+			h.logger.Error("failed to join party by code", "error", err, "party_id", partyID)
+			h.editDeferredResponseWithComponents(appID, token, "Failed to join the party. It may no longer be available.", nil)
+			return
+		}
+
+		h.logger.Info("user joined party",
+			"party_id", partyID,
+			"discord_id", clickerID,
+			"ags_id", *clickerUser.UserID,
+		)
+
+		successMessage := "You joined the party!"
+		if voiceChannelID != "" {
+			successMessage = fmt.Sprintf("You joined the party! Join voice: <#%s>", voiceChannelID)
+		}
+		h.editDeferredResponseWithComponents(appID, token, successMessage, disabledPartyButtons(customID))
+
 		if voiceChannelID != "" {
 			if err := h.discordClient.MoveUserToVoiceChannel(bgCtx, guildID, clickerID, voiceChannelID); err != nil {
 				if isUserNotConnectedToVoiceError(err) {
@@ -819,6 +857,38 @@ func (h *Handler) sendPartyOAuthBootstrapResponse(
 	})
 
 	h.sendComponentUpdateResponse(w, "Authorize your account to join this party.", []Component{
+		{
+			Type: ComponentTypeActionRow,
+			Components: []Component{
+				{
+					Type:  ComponentTypeButton,
+					Style: ButtonStyleLink,
+					Label: "Authorize and Join",
+					URL:   oauthURL,
+				},
+			},
+		},
+	})
+}
+
+// editDeferredPartyOAuthBootstrapResponse edits a deferred response with the OAuth bootstrap UI.
+func (h *Handler) editDeferredPartyOAuthBootstrapResponse(
+	appID, token, discordUserID, partyID, joinCode, guildID, voiceChannelID string,
+) {
+	if h.linkHandler == nil {
+		h.editDeferredResponseWithComponents(appID, token, "Authorization required. Use /link first, then accept the invite again.", nil)
+		return
+	}
+
+	oauthURL := h.linkHandler.GenerateOAuthActionURL(discordUserID, &OAuthActionState{
+		Type:           OAuthActionTypePartyAccept,
+		PartyID:        partyID,
+		JoinCode:       joinCode,
+		GuildID:        guildID,
+		VoiceChannelID: voiceChannelID,
+	})
+
+	h.editDeferredResponseWithComponents(appID, token, "Authorize your account to join this party.", []Component{
 		{
 			Type: ComponentTypeActionRow,
 			Components: []Component{
@@ -1077,83 +1147,93 @@ func (h *Handler) handleRankCommand(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
-	// Look up AGS user by Discord ID
-	namespace := os.Getenv("AB_NAMESPACE")
-	agsUser, err := h.iamClient.GetUserByPlatformUserID(ctx, "discord", targetDiscordID)
-	if err != nil || agsUser == nil || agsUser.UserID == nil || *agsUser.UserID == "" {
-		h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", targetDiscordID)
-		if subcommand == "me" {
-			h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		} else {
-			h.sendEphemeralResponse(w, "That user's account is not linked.")
-		}
-		return
-	}
-	agsUserID := *agsUser.UserID
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	// Fetch leaderboard rank and stats in parallel
-	var wg sync.WaitGroup
-	var rankResult *ags.UserRanking
-	var statsResult map[string]float64
-	var rankErr, statsErr error
+	appID := interaction.ApplicationID
+	token := interaction.Token
 
-	wg.Add(2)
 	go func() {
-		defer wg.Done()
-		if rankConfig.LeaderboardID != "" {
-			rankResult, rankErr = h.leaderboardClient.GetUserRanking(ctx, namespace, rankConfig.LeaderboardID, agsUserID)
+		bgCtx := context.Background()
+
+		// Look up AGS user by Discord ID
+		namespace := os.Getenv("AB_NAMESPACE")
+		agsUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", targetDiscordID)
+		if err != nil || agsUser == nil || agsUser.UserID == nil || *agsUser.UserID == "" {
+			h.logger.Error("failed to resolve AGS user by Discord ID", "error", err, "discord_id", targetDiscordID)
+			if subcommand == "me" {
+				h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			} else {
+				h.editDeferredResponse(appID, token, "That user's account is not linked.")
+			}
+			return
 		}
+		agsUserID := *agsUser.UserID
+
+		// Fetch leaderboard rank and stats in parallel
+		var wg sync.WaitGroup
+		var rankResult *ags.UserRanking
+		var statsResult map[string]float64
+		var rankErr, statsErr error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if rankConfig.LeaderboardID != "" {
+				rankResult, rankErr = h.leaderboardClient.GetUserRanking(bgCtx, namespace, rankConfig.LeaderboardID, agsUserID)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if len(rankConfig.StatisticKeys) > 0 {
+				statsResult, statsErr = h.statisticsClient.GetUserStatItems(bgCtx, namespace, agsUserID, rankConfig.StatisticKeys)
+			} else {
+				statsResult = make(map[string]float64)
+			}
+		}()
+		wg.Wait()
+
+		// Check for errors
+		if rankErr != nil {
+			h.logger.Error("failed to fetch leaderboard ranking", "error", rankErr, "user_id", agsUserID)
+			h.editDeferredResponse(appID, token, "Failed to fetch ranking data. Please try again later.")
+			return
+		}
+		if statsErr != nil {
+			h.logger.Error("failed to fetch statistics", "error", statsErr, "user_id", agsUserID)
+			h.editDeferredResponse(appID, token, "Failed to fetch ranking data. Please try again later.")
+			return
+		}
+
+		// Prepare rank string
+		rankStr := "Unranked"
+		if rankResult != nil {
+			rankStr = fmt.Sprintf("%d", rankResult.Rank)
+		}
+
+		// Prepare stats map as strings
+		statsStrMap := make(map[string]string)
+		for _, key := range rankConfig.StatisticKeys {
+			if val, ok := statsResult[key]; ok {
+				statsStrMap[key] = fmt.Sprintf("%.0f", val)
+			} else {
+				statsStrMap[key] = "N/A"
+			}
+		}
+
+		// Render message from template
+		discordMention := fmt.Sprintf("<@%s>", targetDiscordID)
+		message := renderRankMessage(rankConfig.BotMessage, discordMention, rankStr, statsStrMap)
+
+		h.logger.Info("rank command processed",
+			"caller", callerDiscordID,
+			"target", targetDiscordID,
+			"ags_user", agsUserID,
+			"rank", rankStr,
+		)
+
+		h.editDeferredResponse(appID, token, message)
 	}()
-	go func() {
-		defer wg.Done()
-		if len(rankConfig.StatisticKeys) > 0 {
-			statsResult, statsErr = h.statisticsClient.GetUserStatItems(ctx, namespace, agsUserID, rankConfig.StatisticKeys)
-		} else {
-			statsResult = make(map[string]float64)
-		}
-	}()
-	wg.Wait()
-
-	// Check for errors
-	if rankErr != nil {
-		h.logger.Error("failed to fetch leaderboard ranking", "error", rankErr, "user_id", agsUserID)
-		h.sendEphemeralResponse(w, "Failed to fetch ranking data. Please try again later.")
-		return
-	}
-	if statsErr != nil {
-		h.logger.Error("failed to fetch statistics", "error", statsErr, "user_id", agsUserID)
-		h.sendEphemeralResponse(w, "Failed to fetch ranking data. Please try again later.")
-		return
-	}
-
-	// Prepare rank string
-	rankStr := "Unranked"
-	if rankResult != nil {
-		rankStr = fmt.Sprintf("%d", rankResult.Rank)
-	}
-
-	// Prepare stats map as strings
-	statsStrMap := make(map[string]string)
-	for _, key := range rankConfig.StatisticKeys {
-		if val, ok := statsResult[key]; ok {
-			statsStrMap[key] = fmt.Sprintf("%.0f", val)
-		} else {
-			statsStrMap[key] = "N/A"
-		}
-	}
-
-	// Render message from template
-	discordMention := fmt.Sprintf("<@%s>", targetDiscordID)
-	message := renderRankMessage(rankConfig.BotMessage, discordMention, rankStr, statsStrMap)
-
-	h.logger.Info("rank command processed",
-		"caller", callerDiscordID,
-		"target", targetDiscordID,
-		"ags_user", agsUserID,
-		"rank", rankStr,
-	)
-
-	h.sendEphemeralResponse(w, message)
 }
 
 // renderRankMessage replaces template placeholders with actual values.
@@ -1209,63 +1289,78 @@ func (h *Handler) handleMatchCommand(ctx context.Context, w http.ResponseWriter,
 		return
 	}
 
-	// Resolve Discord IDs to AGS user IDs
-	agsUsers, err := h.resolveDiscordToAGSUsers(ctx, discordUserIDs)
-	if err != nil {
-		h.logger.Error("failed to resolve users", "error", err)
-		h.sendEphemeralResponse(w, err.Error())
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	agsUserIDs := make([]string, 0, len(agsUsers))
-	for _, u := range agsUsers {
-		agsUserIDs = append(agsUserIDs, u.agsUserID)
-	}
+	appID := interaction.ApplicationID
+	token := interaction.Token
+	channelID := interaction.ChannelID
 
-	// Query party memberships for all users
-	partyInfoMap, err := h.sessionClient.GetUsersPartyInfo(ctx, agsUserIDs)
-	if err != nil {
-		h.logger.Error("failed to query party info", "error", err)
-		h.sendEphemeralResponse(w, "Failed to check party memberships. Please try again.")
-		return
-	}
-
-	// Build teams from party information
-	teams, err := buildTeamsFromParties(agsUserIDs, partyInfoMap)
-	if err != nil {
-		h.sendEphemeralResponse(w, err.Error())
-		return
-	}
-
-	// Create game session with teams
-	sessionResp, err := h.sessionClient.CreateMatchSession(ctx, matchConfig.PartyConfigurationName, teams)
-	if err != nil {
-		h.logger.Error("failed to create match session", "error", err)
-		h.sendEphemeralResponse(w, "Failed to create match session. Please try again.")
-		return
-	}
-
-	// Build user mentions for response
-	userMentions := make([]string, len(discordUserIDs))
-	for i, uid := range discordUserIDs {
-		userMentions[i] = fmt.Sprintf("<@%s>", uid)
-	}
-
-	message := fmt.Sprintf("Match created with %d teams! Players: %s\nOpen your game to join.",
-		len(teams),
-		strings.Join(userMentions, ", "))
-
-	h.sendTextResponse(w, message)
-
-	h.logger.Info("match session created",
-		"session_id", *sessionResp.ID,
-		"num_teams", len(teams),
-		"num_players", len(discordUserIDs),
-	)
-
-	// Send DM with Launch Game button to each player asynchronously
 	go func() {
 		bgCtx := context.Background()
+
+		// Resolve Discord IDs to AGS user IDs
+		agsUsers, err := h.resolveDiscordToAGSUsers(bgCtx, discordUserIDs)
+		if err != nil {
+			h.logger.Error("failed to resolve users", "error", err)
+			h.editDeferredResponse(appID, token, err.Error())
+			return
+		}
+
+		agsUserIDs := make([]string, 0, len(agsUsers))
+		for _, u := range agsUsers {
+			agsUserIDs = append(agsUserIDs, u.agsUserID)
+		}
+
+		// Query party memberships for all users
+		partyInfoMap, err := h.sessionClient.GetUsersPartyInfo(bgCtx, agsUserIDs)
+		if err != nil {
+			h.logger.Error("failed to query party info", "error", err)
+			h.editDeferredResponse(appID, token, "Failed to check party memberships. Please try again.")
+			return
+		}
+
+		// Build teams from party information
+		teams, err := buildTeamsFromParties(agsUserIDs, partyInfoMap)
+		if err != nil {
+			h.editDeferredResponse(appID, token, err.Error())
+			return
+		}
+
+		// Create game session with teams
+		sessionResp, err := h.sessionClient.CreateMatchSession(bgCtx, matchConfig.PartyConfigurationName, teams)
+		if err != nil {
+			h.logger.Error("failed to create match session", "error", err)
+			h.editDeferredResponse(appID, token, "Failed to create match session. Please try again.")
+			return
+		}
+
+		// Build user mentions for response
+		userMentions := make([]string, len(discordUserIDs))
+		for i, uid := range discordUserIDs {
+			userMentions[i] = fmt.Sprintf("<@%s>", uid)
+		}
+
+		message := fmt.Sprintf("Match created with %d teams! Players: %s\nOpen your game to join.",
+			len(teams),
+			strings.Join(userMentions, ", "))
+
+		// Post public match announcement to the channel
+		if h.discordClient != nil {
+			if err := h.discordClient.SendMessage(bgCtx, channelID, message, nil); err != nil {
+				h.logger.Error("failed to send match message to channel", "error", err, "channel", channelID)
+			}
+		}
+
+		h.editDeferredResponse(appID, token, "Match created successfully!")
+
+		h.logger.Info("match session created",
+			"session_id", *sessionResp.ID,
+			"num_teams", len(teams),
+			"num_players", len(discordUserIDs),
+		)
+
+		// Send DM with Launch Game button to each player
 		for _, discordID := range discordUserIDs {
 			dmContent := "A match has been created! Open your game to join."
 			if err := h.sendDMWithLaunchButton(bgCtx, discordID, dmContent); err != nil {
@@ -1560,6 +1655,50 @@ func (h *Handler) sendResponse(w http.ResponseWriter, response InteractionRespon
 	}
 }
 
+// editDeferredResponse edits a deferred interaction response with the given content.
+func (h *Handler) editDeferredResponse(appID, token, content string) {
+	if h.discordClient == nil {
+		return
+	}
+	ctx := context.Background()
+	if err := h.discordClient.EditOriginalInteractionResponse(ctx, appID, token, content); err != nil {
+		h.logger.Error("failed to edit deferred response", "error", err)
+	}
+}
+
+// sendDeferredUpdateResponse sends a deferred update response (type 6) for component interactions.
+// The caller must follow up by editing the original response via the webhook endpoint.
+func (h *Handler) sendDeferredUpdateResponse(w http.ResponseWriter) {
+	response := InteractionResponse{
+		Type: InteractionResponseTypeDeferredUpdateMessage,
+	}
+
+	h.sendResponse(w, response)
+}
+
+// editDeferredResponseWithComponents edits a deferred interaction response with content and components.
+func (h *Handler) editDeferredResponseWithComponents(appID, token, content string, components []Component) {
+	if h.discordClient == nil {
+		return
+	}
+	ctx := context.Background()
+	if components == nil {
+		components = []Component{}
+	}
+	if err := h.discordClient.EditOriginalInteractionResponseWithComponents(ctx, appID, token, content, components); err != nil {
+		h.logger.Error("failed to edit deferred response with components", "error", err)
+	}
+}
+
+// oauthConsentMessage returns an authorization message with a clickable OAuth link.
+func (h *Handler) oauthConsentMessage(discordUserID, message string) string {
+	if h.linkHandler == nil {
+		return "Authorization required. Use /link first, then retry."
+	}
+	oauthURL := h.linkHandler.GenerateOAuthURL(discordUserID)
+	return fmt.Sprintf("%s\n\n[Authorize](%s)", message, oauthURL)
+}
+
 // handleCreatePartyCommand handles party creation slash commands.
 // Supports both legacy /create-party and new /party create payload shapes.
 func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -1598,42 +1737,11 @@ func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseW
 		return
 	}
 
-	// Resolve all Discord IDs to AGS user IDs in parallel
-	allDiscordIDs := append([]string{leaderDiscordID}, memberDiscordIDs...)
-	agsUserMap, unlinked := h.resolveDiscordUsersToAGS(ctx, allDiscordIDs)
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	if len(unlinked) > 0 {
-		mentions := make([]string, len(unlinked))
-		for i, uid := range unlinked {
-			mentions[i] = fmt.Sprintf("<@%s>", uid)
-		}
-		h.sendEphemeralResponse(w, fmt.Sprintf(
-			"The following users need to link their accounts first: %s. Use /link to get started.",
-			strings.Join(mentions, ", "),
-		))
-		return
-	}
-
-	leaderAGSID := agsUserMap[leaderDiscordID]
-	leaderAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, leaderAGSID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, leaderDiscordID, "Authorization required to create and join party. Please authorize and run /party create again.")
-			return
-		}
-		h.logger.Error("failed to get leader user access token for party create",
-			"error", err,
-			"leader_discord_id", leaderDiscordID,
-			"leader_ags_id", leaderAGSID,
-		)
-		h.sendEphemeralResponse(w, "Failed to authorize your account for party creation. Please try again.")
-		return
-	}
-
-	// Respond immediately with a public message
-	h.sendTextResponse(w, fmt.Sprintf("<@%s> is creating a party...", leaderDiscordID))
-
-	// Do the rest asynchronously
+	appID := interaction.ApplicationID
+	token := interaction.Token
 	guildID := interaction.GuildID
 	channelID := interaction.ChannelID
 	leaderDisplayName := ""
@@ -1646,8 +1754,41 @@ func (h *Handler) handleCreatePartyCommand(ctx context.Context, w http.ResponseW
 
 	go func() {
 		bgCtx := context.Background()
+
+		// Resolve all Discord IDs to AGS user IDs in parallel
+		allDiscordIDs := append([]string{leaderDiscordID}, memberDiscordIDs...)
+		agsUserMap, unlinked := h.resolveDiscordUsersToAGS(bgCtx, allDiscordIDs)
+
+		if len(unlinked) > 0 {
+			mentions := make([]string, len(unlinked))
+			for i, uid := range unlinked {
+				mentions[i] = fmt.Sprintf("<@%s>", uid)
+			}
+			h.editDeferredResponse(appID, token, fmt.Sprintf(
+				"The following users need to link their accounts first: %s. Use /link to get started.",
+				strings.Join(mentions, ", "),
+			))
+			return
+		}
+
+		leaderAGSID := agsUserMap[leaderDiscordID]
+		leaderAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(bgCtx, leaderAGSID)
+		if err != nil {
+			if errors.Is(err, usertoken.ErrUserAuthRequired) {
+				h.editDeferredResponse(appID, token, h.oauthConsentMessage(leaderDiscordID, "Authorization required to create and join party. Please authorize and run /party create again."))
+				return
+			}
+			h.logger.Error("failed to get leader user access token for party create",
+				"error", err,
+				"leader_discord_id", leaderDiscordID,
+				"leader_ags_id", leaderAGSID,
+			)
+			h.editDeferredResponse(appID, token, "Failed to authorize your account for party creation. Please try again.")
+			return
+		}
+
 		h.createPartyAsync(bgCtx, partyCfg, leaderDiscordID, leaderAGSID, leaderDisplayName,
-			leaderAccessToken, memberDiscordIDs, agsUserMap, guildID, channelID)
+			leaderAccessToken, memberDiscordIDs, agsUserMap, guildID, channelID, appID, token)
 	}()
 }
 
@@ -1682,33 +1823,43 @@ func (h *Handler) handlePartyJoinCommand(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		return
-	}
-	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Target user has not linked their account yet.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	if err = ops.JoinUsersParty(ctx, actorAGSID, targetAGSID); err != nil {
-		switch {
-		case errors.Is(err, workflow.ErrActorAlreadyInParty):
-			h.sendEphemeralResponse(w, "You are already in a party. Use /party leave first.")
-		case errors.Is(err, workflow.ErrTargetNotInParty):
-			h.sendEphemeralResponse(w, "That user is not currently in a party.")
-		case errors.Is(err, usertoken.ErrUserAuthRequired):
-			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to join party actions.")
-		default:
-			h.logger.Error("failed to join target user's party", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
-			h.sendEphemeralResponse(w, "Failed to join party. Please try again.")
+	appID := interaction.ApplicationID
+	token := interaction.Token
+
+	go func() {
+		bgCtx := context.Background()
+
+		actorAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, actorDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			return
 		}
-		return
-	}
+		targetAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, targetDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Target user has not linked their account yet.")
+			return
+		}
 
-	h.sendEphemeralResponse(w, fmt.Sprintf("You joined <@%s>'s party.", targetDiscordID))
+		if err = ops.JoinUsersParty(bgCtx, actorAGSID, targetAGSID); err != nil {
+			switch {
+			case errors.Is(err, workflow.ErrActorAlreadyInParty):
+				h.editDeferredResponse(appID, token, "You are already in a party. Use /party leave first.")
+			case errors.Is(err, workflow.ErrTargetNotInParty):
+				h.editDeferredResponse(appID, token, "That user is not currently in a party.")
+			case errors.Is(err, usertoken.ErrUserAuthRequired):
+				h.editDeferredResponse(appID, token, h.oauthConsentMessage(actorDiscordID, "Authorization required to join party actions."))
+			default:
+				h.logger.Error("failed to join target user's party", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
+				h.editDeferredResponse(appID, token, "Failed to join party. Please try again.")
+			}
+			return
+		}
+
+		h.editDeferredResponse(appID, token, fmt.Sprintf("You joined <@%s>'s party.", targetDiscordID))
+	}()
 }
 
 func (h *Handler) handlePartyLeaveCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -1736,26 +1887,36 @@ func (h *Handler) handlePartyLeaveCommand(ctx context.Context, w http.ResponseWr
 		return
 	}
 
-	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	if err = ops.LeaveOwnParty(ctx, actorAGSID); err != nil {
-		switch {
-		case errors.Is(err, workflow.ErrActorNotInParty):
-			h.sendEphemeralResponse(w, "You are not currently in a party.")
-		case errors.Is(err, usertoken.ErrUserAuthRequired):
-			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to leave party actions.")
-		default:
-			h.logger.Error("failed to leave party", "error", err, "actor_discord_id", actorDiscordID)
-			h.sendEphemeralResponse(w, "Failed to leave party. Please try again.")
+	appID := interaction.ApplicationID
+	token := interaction.Token
+
+	go func() {
+		bgCtx := context.Background()
+
+		actorAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, actorDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			return
 		}
-		return
-	}
 
-	h.sendEphemeralResponse(w, "You left your party.")
+		if err = ops.LeaveOwnParty(bgCtx, actorAGSID); err != nil {
+			switch {
+			case errors.Is(err, workflow.ErrActorNotInParty):
+				h.editDeferredResponse(appID, token, "You are not currently in a party.")
+			case errors.Is(err, usertoken.ErrUserAuthRequired):
+				h.editDeferredResponse(appID, token, h.oauthConsentMessage(actorDiscordID, "Authorization required to leave party actions."))
+			default:
+				h.logger.Error("failed to leave party", "error", err, "actor_discord_id", actorDiscordID)
+				h.editDeferredResponse(appID, token, "Failed to leave party. Please try again.")
+			}
+			return
+		}
+
+		h.editDeferredResponse(appID, token, "You left your party.")
+	}()
 }
 
 func (h *Handler) handlePartyKickCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -1789,44 +1950,55 @@ func (h *Handler) handlePartyKickCommand(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	actorAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, actorDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		return
-	}
-	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Target user has not linked their account yet.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	warning, err := ops.KickFromOwnParty(ctx, actorAGSID, targetAGSID, interaction.GuildID, targetDiscordID)
-	if err != nil {
-		switch {
-		case errors.Is(err, workflow.ErrSelfKickNotAllowed):
-			h.sendEphemeralResponse(w, "You cannot kick yourself. Use /party leave.")
-		case errors.Is(err, workflow.ErrActorNotInParty):
-			h.sendEphemeralResponse(w, "You are not currently in a party.")
-		case errors.Is(err, workflow.ErrTargetNotInParty):
-			h.sendEphemeralResponse(w, "That user is not currently in a party.")
-		case errors.Is(err, workflow.ErrPartyMismatch):
-			h.sendEphemeralResponse(w, "That user is not in your party.")
-		case errors.Is(err, workflow.ErrNotPartyLeader):
-			h.sendEphemeralResponse(w, "Only the party leader can kick members.")
-		case errors.Is(err, usertoken.ErrUserAuthRequired):
-			h.sendOAuthConsentResponse(w, actorDiscordID, "Authorization required to kick party members.")
-		default:
-			h.logger.Error("failed to kick party member", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
-			h.sendEphemeralResponse(w, "Failed to kick party member. Please try again.")
+	appID := interaction.ApplicationID
+	token := interaction.Token
+	guildID := interaction.GuildID
+
+	go func() {
+		bgCtx := context.Background()
+
+		actorAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, actorDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			return
 		}
-		return
-	}
+		targetAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, targetDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Target user has not linked their account yet.")
+			return
+		}
 
-	msg := fmt.Sprintf("Removed <@%s> from the party.", targetDiscordID)
-	if warning != "" {
-		msg = msg + " " + warning
-	}
-	h.sendEphemeralResponse(w, msg)
+		warning, err := ops.KickFromOwnParty(bgCtx, actorAGSID, targetAGSID, guildID, targetDiscordID)
+		if err != nil {
+			switch {
+			case errors.Is(err, workflow.ErrSelfKickNotAllowed):
+				h.editDeferredResponse(appID, token, "You cannot kick yourself. Use /party leave.")
+			case errors.Is(err, workflow.ErrActorNotInParty):
+				h.editDeferredResponse(appID, token, "You are not currently in a party.")
+			case errors.Is(err, workflow.ErrTargetNotInParty):
+				h.editDeferredResponse(appID, token, "That user is not currently in a party.")
+			case errors.Is(err, workflow.ErrPartyMismatch):
+				h.editDeferredResponse(appID, token, "That user is not in your party.")
+			case errors.Is(err, workflow.ErrNotPartyLeader):
+				h.editDeferredResponse(appID, token, "Only the party leader can kick members.")
+			case errors.Is(err, usertoken.ErrUserAuthRequired):
+				h.editDeferredResponse(appID, token, h.oauthConsentMessage(actorDiscordID, "Authorization required to kick party members."))
+			default:
+				h.logger.Error("failed to kick party member", "error", err, "actor_discord_id", actorDiscordID, "target_discord_id", targetDiscordID)
+				h.editDeferredResponse(appID, token, "Failed to kick party member. Please try again.")
+			}
+			return
+		}
+
+		msg := fmt.Sprintf("Removed <@%s> from the party.", targetDiscordID)
+		if warning != "" {
+			msg = msg + " " + warning
+		}
+		h.editDeferredResponse(appID, token, msg)
+	}()
 }
 
 func (h *Handler) handlePartyInviteCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -1862,90 +2034,98 @@ func (h *Handler) handlePartyInviteCommand(ctx context.Context, w http.ResponseW
 		return
 	}
 
-	inviterAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, inviterDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "Your account is not linked. Use /link first.")
-		return
-	}
-	targetAGSID, err := h.resolveAGSUserIDByDiscordID(ctx, targetDiscordID)
-	if err != nil {
-		h.sendEphemeralResponse(w, "That user has not linked their account.")
-		return
-	}
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	targetPartyInfo, err := h.sessionClient.GetUserPartyInfo(ctx, targetAGSID)
-	if err != nil {
-		h.logger.Error("failed to query target party info for invite",
-			"error", err,
-			"inviter_discord_id", inviterDiscordID,
-			"target_discord_id", targetDiscordID,
-			"target_ags_id", targetAGSID,
-		)
-		h.sendEphemeralResponse(w, "Failed to check target party status. Please try again.")
-		return
-	}
-	if targetPartyInfo != nil && targetPartyInfo.PartyID != "" {
-		h.sendEphemeralResponse(w, "That user is already in a party.")
-		return
-	}
-
-	inviterAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(ctx, inviterAGSID)
-	if err != nil {
-		if errors.Is(err, usertoken.ErrUserAuthRequired) {
-			h.sendOAuthConsentResponse(w, inviterDiscordID, "Authorization required to invite party members. Please authorize and run /party invite again.")
-			return
-		}
-		h.logger.Error("failed to get inviter access token for party invite",
-			"error", err,
-			"inviter_discord_id", inviterDiscordID,
-			"inviter_ags_id", inviterAGSID,
-		)
-		h.sendEphemeralResponse(w, "Failed to authorize your account. Please try again.")
-		return
-	}
-
-	currentParty, err := h.sessionClient.GetCurrentPartyAsUser(ctx, inviterAccessToken)
-	if err != nil {
-		h.logger.Error("failed to query inviter current party",
-			"error", err,
-			"inviter_discord_id", inviterDiscordID,
-			"inviter_ags_id", inviterAGSID,
-		)
-		h.sendEphemeralResponse(w, "Failed to check your party. Please try again.")
-		return
-	}
-	if currentParty == nil || currentParty.ID == nil || *currentParty.ID == "" {
-		h.sendEphemeralResponse(w, "You are not currently in a party.")
-		return
-	}
-	if currentParty.LeaderID == nil || *currentParty.LeaderID != inviterAGSID {
-		h.sendEphemeralResponse(w, "Only the party leader can invite members.")
-		return
-	}
-
-	partyID := *currentParty.ID
-	joinCode := ""
-	if currentParty.Code != nil {
-		joinCode = *currentParty.Code
-	}
-	if joinCode == "" {
-		joinCode, err = h.sessionClient.EnsurePartyJoinCodeAsUser(ctx, partyID, inviterAccessToken)
-		if err != nil {
-			h.logger.Error("failed to ensure party join code for invite",
-				"error", err,
-				"party_id", partyID,
-				"inviter_discord_id", inviterDiscordID,
-			)
-			h.sendEphemeralResponse(w, "Failed to prepare party invite. Please try again.")
-			return
-		}
-	}
-
-	voiceChannelID := h.resolvePartyVoiceChannelID(ctx, partyID)
-	h.sendEphemeralResponse(w, fmt.Sprintf("Processing invitation for <@%s>.", targetDiscordID))
+	appID := interaction.ApplicationID
+	token := interaction.Token
+	guildID := interaction.GuildID
 
 	go func() {
-		dmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		bgCtx := context.Background()
+
+		inviterAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, inviterDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
+			return
+		}
+		targetAGSID, err := h.resolveAGSUserIDByDiscordID(bgCtx, targetDiscordID)
+		if err != nil {
+			h.editDeferredResponse(appID, token, "That user has not linked their account.")
+			return
+		}
+
+		targetPartyInfo, err := h.sessionClient.GetUserPartyInfo(bgCtx, targetAGSID)
+		if err != nil {
+			h.logger.Error("failed to query target party info for invite",
+				"error", err,
+				"inviter_discord_id", inviterDiscordID,
+				"target_discord_id", targetDiscordID,
+				"target_ags_id", targetAGSID,
+			)
+			h.editDeferredResponse(appID, token, "Failed to check target party status. Please try again.")
+			return
+		}
+		if targetPartyInfo != nil && targetPartyInfo.PartyID != "" {
+			h.editDeferredResponse(appID, token, "That user is already in a party.")
+			return
+		}
+
+		inviterAccessToken, err := h.userTokenProvider.GetAccessTokenForUser(bgCtx, inviterAGSID)
+		if err != nil {
+			if errors.Is(err, usertoken.ErrUserAuthRequired) {
+				h.editDeferredResponse(appID, token, h.oauthConsentMessage(inviterDiscordID, "Authorization required to invite party members. Please authorize and run /party invite again."))
+				return
+			}
+			h.logger.Error("failed to get inviter access token for party invite",
+				"error", err,
+				"inviter_discord_id", inviterDiscordID,
+				"inviter_ags_id", inviterAGSID,
+			)
+			h.editDeferredResponse(appID, token, "Failed to authorize your account. Please try again.")
+			return
+		}
+
+		currentParty, err := h.sessionClient.GetCurrentPartyAsUser(bgCtx, inviterAccessToken)
+		if err != nil {
+			h.logger.Error("failed to query inviter current party",
+				"error", err,
+				"inviter_discord_id", inviterDiscordID,
+				"inviter_ags_id", inviterAGSID,
+			)
+			h.editDeferredResponse(appID, token, "Failed to check your party. Please try again.")
+			return
+		}
+		if currentParty == nil || currentParty.ID == nil || *currentParty.ID == "" {
+			h.editDeferredResponse(appID, token, "You are not currently in a party.")
+			return
+		}
+		if currentParty.LeaderID == nil || *currentParty.LeaderID != inviterAGSID {
+			h.editDeferredResponse(appID, token, "Only the party leader can invite members.")
+			return
+		}
+
+		partyID := *currentParty.ID
+		joinCode := ""
+		if currentParty.Code != nil {
+			joinCode = *currentParty.Code
+		}
+		if joinCode == "" {
+			joinCode, err = h.sessionClient.EnsurePartyJoinCodeAsUser(bgCtx, partyID, inviterAccessToken)
+			if err != nil {
+				h.logger.Error("failed to ensure party join code for invite",
+					"error", err,
+					"party_id", partyID,
+					"inviter_discord_id", inviterDiscordID,
+				)
+				h.editDeferredResponse(appID, token, "Failed to prepare party invite. Please try again.")
+				return
+			}
+		}
+
+		voiceChannelID := h.resolvePartyVoiceChannelID(bgCtx, partyID)
+
+		dmCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 		defer cancel()
 
 		if dmErr := h.sendPartyInviteDM(
@@ -1954,7 +2134,7 @@ func (h *Handler) handlePartyInviteCommand(ctx context.Context, w http.ResponseW
 			targetDiscordID,
 			partyID,
 			joinCode,
-			interaction.GuildID,
+			guildID,
 			voiceChannelID,
 		); dmErr != nil {
 			h.logger.Error("failed to send party invite DM",
@@ -1963,7 +2143,11 @@ func (h *Handler) handlePartyInviteCommand(ctx context.Context, w http.ResponseW
 				"inviter_discord_id", inviterDiscordID,
 				"target_discord_id", targetDiscordID,
 			)
+			h.editDeferredResponse(appID, token, fmt.Sprintf("Failed to send invite DM to <@%s>. They may have DMs disabled.", targetDiscordID))
+			return
 		}
+
+		h.editDeferredResponse(appID, token, fmt.Sprintf("Invitation sent to <@%s>.", targetDiscordID))
 	}()
 }
 
@@ -1998,16 +2182,15 @@ func (h *Handler) resolvePartyVoiceChannelID(ctx context.Context, partyID string
 	return normalizeVoiceChannelID(voiceChannelID)
 }
 
-func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, guildID, voiceChannelID, leaderDiscordID string) {
+func (h *Handler) cachePartyMetadata(ctx context.Context, partyID, voiceChannelID, leaderDiscordID string) {
 	if h.partyCache == nil || partyID == "" {
 		return
 	}
-	if err := h.partyCache.SetPartyMetadata(ctx, partyID, guildID, voiceChannelID, leaderDiscordID); err != nil {
+	if err := h.partyCache.SetPartyMetadata(ctx, partyID, voiceChannelID, leaderDiscordID); err != nil {
 		h.logger.Warn(
 			"failed to cache party metadata",
 			"error", err,
 			"party_id", partyID,
-			"guild_id", guildID,
 			"voice_channel_id", voiceChannelID,
 		)
 	}
@@ -2076,12 +2259,13 @@ func (h *Handler) createPartyAsync(
 	memberDiscordIDs []string,
 	agsUserMap map[string]string,
 	guildID, channelID string,
+	appID, interactionToken string,
 ) {
 	// 1. Create AGS party
 	partyResp, err := h.sessionClient.CreateParty(ctx, partyCfg.SessionTemplateName, leaderAGSID)
 	if err != nil {
 		h.logger.Error("failed to create AGS party", "error", err)
-		_ = h.discordClient.SendMessage(ctx, channelID, "Failed to create party. Please try again later.", nil)
+		h.editDeferredResponse(appID, interactionToken, "Failed to create party. Please try again later.")
 		return
 	}
 
@@ -2099,12 +2283,12 @@ func (h *Handler) createPartyAsync(
 		"join_code", joinCode,
 		"leader", leaderDiscordID,
 	)
-	h.cachePartyMetadata(ctx, partyID, guildID, "", leaderDiscordID)
+	h.cachePartyMetadata(ctx, partyID, "", leaderDiscordID)
 
 	// 1b. Ensure leader is an active joined member (not just invited).
 	if joinCode == "" {
 		h.logger.Error("missing join code for created party", "party_id", partyID, "leader", leaderDiscordID)
-		_ = h.discordClient.SendMessage(ctx, channelID, "Failed to finalize party setup: missing join code.", nil)
+		h.editDeferredResponse(appID, interactionToken, "Failed to finalize party setup: missing join code.")
 		return
 	}
 	if _, err = h.sessionClient.JoinPartyByCodeAsUser(ctx, joinCode, leaderAccessToken); err != nil {
@@ -2114,9 +2298,8 @@ func (h *Handler) createPartyAsync(
 			"leader", leaderDiscordID,
 			"leader_ags_id", leaderAGSID,
 		)
-		_ = h.discordClient.SendMessage(ctx, channelID,
+		h.editDeferredResponse(appID, interactionToken,
 			fmt.Sprintf("Party was created but <@%s> could not be joined automatically. Please run /link and retry /party create.", leaderDiscordID),
-			nil,
 		)
 		return
 	}
@@ -2142,7 +2325,7 @@ func (h *Handler) createPartyAsync(
 		} else {
 			voiceChannelID = voiceChannel.ID
 			h.logger.Info("voice channel created", "channel_id", voiceChannelID, "name", voiceChannelName)
-			h.cachePartyMetadata(ctx, partyID, guildID, voiceChannelID, leaderDiscordID)
+			h.cachePartyMetadata(ctx, partyID, voiceChannelID, leaderDiscordID)
 
 			if moveErr := h.discordClient.MoveUserToVoiceChannel(ctx, guildID, leaderDiscordID, voiceChannelID); moveErr != nil {
 				h.logger.Warn("could not move leader to voice channel (may not be in voice)", "error", moveErr)
@@ -2162,6 +2345,7 @@ func (h *Handler) createPartyAsync(
 	confirmMsg := fmt.Sprintf("Party created by <@%s>! Invited: %s.%s",
 		leaderDiscordID, strings.Join(memberMentions, ", "), voiceChannelMention)
 	_ = h.discordClient.SendMessage(ctx, channelID, confirmMsg, nil)
+	h.editDeferredResponse(appID, interactionToken, "Party created successfully!")
 
 	// 4. Send DM invitations to each member
 	for _, memberDiscordID := range memberDiscordIDs {

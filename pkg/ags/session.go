@@ -20,10 +20,15 @@ import (
 	openapiclient "github.com/go-openapi/runtime/client"
 )
 
+type partyQueryService interface {
+	AdminQueryPartiesShort(params *party.AdminQueryPartiesParams) (*sessionclientmodels.ApimodelsPartyQueryResponse, error)
+}
+
 // SessionClient wraps the AGS Session SDK for creating game sessions and querying parties.
 type SessionClient struct {
 	gameSessionService    *session.GameSessionService
 	partyService          *session.PartyService
+	partyQuery            partyQueryService
 	sessionStorageService *session.SessionStorageService
 }
 
@@ -56,6 +61,7 @@ func NewSessionClient(tokenRepo repository.TokenRepository, configRepo repositor
 	return &SessionClient{
 		gameSessionService:    gameSessionService,
 		partyService:          partyService,
+		partyQuery:            partyService,
 		sessionStorageService: sessionStorageService,
 	}
 }
@@ -131,6 +137,29 @@ func (c *SessionClient) GetUserPartyInfo(ctx context.Context, userID string) (*U
 	}
 
 	return info, nil
+}
+
+// CheckPartyExists checks if a party still exists and is active in AGS.
+func (c *SessionClient) CheckPartyExists(ctx context.Context, partyID string) (bool, error) {
+	namespace := os.Getenv("AB_NAMESPACE")
+
+	params := &party.AdminQueryPartiesParams{
+		Namespace: namespace,
+		PartyID:   &partyID,
+		Context:   ctx,
+	}
+
+	response, err := c.partyQuery.AdminQueryPartiesShort(params)
+	if err != nil {
+		return false, fmt.Errorf("query party %s: %w", partyID, err)
+	}
+
+	if response == nil || len(response.Data) == 0 {
+		return false, nil
+	}
+
+	p := response.Data[0]
+	return p.IsActive != nil && *p.IsActive, nil
 }
 
 // GetUsersPartyInfo queries party info for multiple users in parallel.

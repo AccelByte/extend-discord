@@ -287,6 +287,7 @@ export interface PartyConfig {
   enabled: boolean;
   sessionTemplateName: string;
   voiceChannelCategory: string;
+  cleanupIntervalSeconds: number;
 }
 
 export async function getPartyConfig(): Promise<PartyConfig> {

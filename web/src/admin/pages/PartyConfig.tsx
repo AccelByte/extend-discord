@@ -18,12 +18,14 @@ export default function PartyConfig() {
   const [enabled, setEnabled] = useState(false);
   const [sessionTemplateName, setSessionTemplateName] = useState('');
   const [voiceChannelCategory, setVoiceChannelCategory] = useState('');
+  const [cleanupIntervalSeconds, setCleanupIntervalSeconds] = useState(0);
 
   useEffect(() => {
     if (partyConfig) {
       setEnabled(Boolean(partyConfig.enabled));
       setSessionTemplateName(partyConfig.sessionTemplateName || '');
       setVoiceChannelCategory(partyConfig.voiceChannelCategory || '');
+      setCleanupIntervalSeconds(partyConfig.cleanupIntervalSeconds || 0);
     }
   }, [partyConfig]);
 
@@ -41,6 +43,7 @@ export default function PartyConfig() {
         enabled,
         sessionTemplateName: trimmedSessionTemplateName,
         voiceChannelCategory: trimmedVoiceChannelCategory,
+        cleanupIntervalSeconds,
       });
       toast.success('Party configuration saved');
     } catch (err) {
@@ -137,6 +140,21 @@ export default function PartyConfig() {
             />
             <p className="text-xs text-muted-foreground">
               Discord category where the party voice channel is created.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="cleanupIntervalSeconds">Cleanup Interval (seconds)</Label>
+            <Input
+              id="cleanupIntervalSeconds"
+              type="number"
+              min={10}
+              value={cleanupIntervalSeconds || ''}
+              onChange={(e) => setCleanupIntervalSeconds(Number(e.target.value) || 0)}
+              placeholder="30"
+            />
+            <p className="text-xs text-muted-foreground">
+              How often the party validator checks for disbanded parties. Minimum 10 seconds, default 30 if left empty.
             </p>
           </div>
 

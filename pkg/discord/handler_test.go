@@ -644,6 +644,19 @@ func TestHandler_PartyInviteSubcommandRoutes(t *testing.T) {
 }
 
 func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
+	// Set up a mock Discord API to capture the deferred response edit.
+	editCh := make(chan string, 1)
+	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			editCh <- body["content"]
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mockDiscord.Close()
+
 	handler, err := NewHandler(testPublicKeyHex, testLogger())
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
@@ -656,6 +669,7 @@ func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 	handler.partyConfigGetter = func() *config.PartyCloudSaveConfig {
 		return &config.PartyCloudSaveConfig{Enabled: true}
 	}
+	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", mockDiscord.URL)
 	handler.SetLinkHandler(NewLinkHandler(&LinkConfig{
 		ClientID:    "123456789012345678",
 		RedirectURI: "https://example.com/callback",
@@ -663,8 +677,10 @@ func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 	}, nil, testLogger()))
 
 	interaction := Interaction{
-		ID:   "123",
-		Type: InteractionTypeApplicationCommand,
+		ID:            "123",
+		Type:          InteractionTypeApplicationCommand,
+		ApplicationID: "app-id",
+		Token:         "interaction-token",
 		Member: &Member{
 			User: &User{ID: "discord-user-1"},
 		},
@@ -691,30 +707,43 @@ func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 		t.Fatalf("status code = %d, want %d", rr.Code, http.StatusOK)
 	}
 
+	// The immediate response should be a deferred ephemeral (type 5).
 	var response InteractionResponse
 	if err = json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
 		t.Fatalf("failed to parse response: %v", err)
 	}
+	if response.Type != InteractionResponseTypeDeferredChannelMessage {
+		t.Fatalf("response type = %d, want deferred (5)", response.Type)
+	}
 
-	if response.Data == nil {
-		t.Fatalf("response data is nil")
-	}
-	if !strings.Contains(response.Data.Content, "Authorization required") {
-		t.Fatalf("response content = %q, want authorization hint", response.Data.Content)
-	}
-	if len(response.Data.Components) == 0 || len(response.Data.Components[0].Components) == 0 {
-		t.Fatalf("response components missing OAuth button")
-	}
-	button := response.Data.Components[0].Components[0]
-	if button.Style != ButtonStyleLink {
-		t.Fatalf("button style = %d, want link style", button.Style)
-	}
-	if !strings.Contains(button.URL, "discord.com/oauth2/authorize") {
-		t.Fatalf("button URL = %q, want Discord OAuth URL", button.URL)
+	// Wait for the goroutine to edit the deferred response.
+	select {
+	case content := <-editCh:
+		if !strings.Contains(content, "Authorization required") {
+			t.Fatalf("edit content = %q, want authorization hint", content)
+		}
+		if !strings.Contains(content, "Authorize") {
+			t.Fatalf("edit content = %q, want OAuth link", content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred response edit")
 	}
 }
 
 func TestHandler_PartyKickSelfKickMessage(t *testing.T) {
+	// Set up a mock Discord API to capture the deferred response edit.
+	editCh := make(chan string, 1)
+	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			editCh <- body["content"]
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mockDiscord.Close()
+
 	handler, err := NewHandler(testPublicKeyHex, testLogger())
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
@@ -730,10 +759,13 @@ func TestHandler_PartyKickSelfKickMessage(t *testing.T) {
 	handler.partyConfigGetter = func() *config.PartyCloudSaveConfig {
 		return &config.PartyCloudSaveConfig{Enabled: true}
 	}
+	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", mockDiscord.URL)
 
 	interaction := Interaction{
-		ID:   "123",
-		Type: InteractionTypeApplicationCommand,
+		ID:            "123",
+		Type:          InteractionTypeApplicationCommand,
+		ApplicationID: "app-id",
+		Token:         "interaction-token",
 		Member: &Member{
 			User: &User{ID: "discord-user-1"},
 		},
@@ -767,11 +799,22 @@ func TestHandler_PartyKickSelfKickMessage(t *testing.T) {
 		t.Fatalf("status code = %d, want %d", rr.Code, http.StatusOK)
 	}
 
+	// The immediate response should be a deferred ephemeral (type 5).
 	var response InteractionResponse
 	if err = json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
 		t.Fatalf("failed to parse response: %v", err)
 	}
-	if response.Data == nil || response.Data.Content != "You cannot kick yourself. Use /party leave." {
-		t.Fatalf("response content = %v, want self-kick guidance", response.Data)
+	if response.Type != InteractionResponseTypeDeferredChannelMessage {
+		t.Fatalf("response type = %d, want deferred (5)", response.Type)
+	}
+
+	// Wait for the goroutine to edit the deferred response.
+	select {
+	case content := <-editCh:
+		if content != "You cannot kick yourself. Use /party leave." {
+			t.Fatalf("edit content = %q, want self-kick guidance", content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred response edit")
 	}
 }

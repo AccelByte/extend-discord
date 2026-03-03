@@ -199,6 +199,32 @@ func (c *RoleClient) DeleteGuildRole(ctx context.Context, guildID string, roleID
 	return nil
 }
 
+// DeleteChannel deletes a Discord channel.
+// DELETE /channels/{channelID}
+// Returns nil for 204 (success) and 404 (already deleted).
+func (c *RoleClient) DeleteChannel(ctx context.Context, channelID string) error {
+	url := fmt.Sprintf("%s/channels/%s", c.baseURL, channelID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bot "+c.botToken)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to delete channel: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// 200 = deleted (returns channel object), 204 = deleted, 404 = already gone
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+
+	respBody, _ := io.ReadAll(resp.Body)
+	return fmt.Errorf("discord API error deleting channel (status %d): %s", resp.StatusCode, string(respBody))
+}
+
 // CreateDMChannel opens a DM channel with a Discord user.
 // POST /users/@me/channels {"recipient_id": "<userID>"}
 func (c *RoleClient) CreateDMChannel(ctx context.Context, userID string) (string, error) {
@@ -417,6 +443,39 @@ func (c *RoleClient) EditOriginalInteractionResponse(ctx context.Context, applic
 	url := fmt.Sprintf("%s/webhooks/%s/%s/messages/@original", c.baseURL, applicationID, interactionToken)
 
 	body := map[string]string{"content": content}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal edit body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("edit interaction response failed (status %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	return nil
+}
+
+// EditOriginalInteractionResponseWithComponents edits a deferred interaction response with content and components.
+func (c *RoleClient) EditOriginalInteractionResponseWithComponents(ctx context.Context, applicationID, interactionToken, content string, components []Component) error {
+	url := fmt.Sprintf("%s/webhooks/%s/%s/messages/@original", c.baseURL, applicationID, interactionToken)
+
+	body := map[string]interface{}{
+		"content":    content,
+		"components": components,
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal edit body: %w", err)

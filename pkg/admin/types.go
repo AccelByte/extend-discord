@@ -141,16 +141,18 @@ type UpdateMatchConfigRequest struct {
 
 // PartyConfigResponse is the response for GET /party.
 type PartyConfigResponse struct {
-	Enabled              bool   `json:"enabled"`
-	SessionTemplateName  string `json:"sessionTemplateName"`
-	VoiceChannelCategory string `json:"voiceChannelCategory"`
+	Enabled                bool   `json:"enabled"`
+	SessionTemplateName    string `json:"sessionTemplateName"`
+	VoiceChannelCategory   string `json:"voiceChannelCategory"`
+	CleanupIntervalSeconds int    `json:"cleanupIntervalSeconds"`
 }
 
 // UpdatePartyConfigRequest is the request for PUT /party.
 type UpdatePartyConfigRequest struct {
-	Enabled              bool   `json:"enabled"`
-	SessionTemplateName  string `json:"sessionTemplateName"`
-	VoiceChannelCategory string `json:"voiceChannelCategory"`
+	Enabled                bool   `json:"enabled"`
+	SessionTemplateName    string `json:"sessionTemplateName"`
+	VoiceChannelCategory   string `json:"voiceChannelCategory"`
+	CleanupIntervalSeconds int    `json:"cleanupIntervalSeconds"`
 }
 
 // GameLaunchConfigResponse is the response for GET /game-launch.

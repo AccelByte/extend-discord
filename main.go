@@ -14,6 +14,7 @@ import (
 	"extend-discord/pkg/discord"
 	"extend-discord/pkg/leaderboard"
 	"extend-discord/pkg/partycache"
+	"extend-discord/pkg/partyvalidator"
 	"extend-discord/pkg/rolesync"
 	"extend-discord/pkg/service"
 	"extend-discord/pkg/taskscheduler"
@@ -320,6 +321,17 @@ func main() {
 			os.Exit(1)
 		}
 		discordHandler.SetPartyCache(cacheStore)
+
+		// Start party validation scheduler
+		pv := partyvalidator.NewValidator(
+			cacheStore,
+			sessionClient,
+			roleClient,
+			configManager.GetPartyConfig,
+			logger,
+		)
+		pv.Start(ctx)
+
 		logger.Info("Discord create-party command handler initialized")
 
 		// Initialize clan sync command handler
