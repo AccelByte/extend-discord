@@ -313,6 +313,15 @@ func main() {
 		discordHandler.SetMatchService(configManager.GetMatchConfig)
 		logger.Info("Discord match command handler initialized")
 
+		// Initialize tournament command handler
+		tournamentBaseURL := common.GetEnv("TOURNAMENT_BASE_URL", "")
+		discordHandler.SetTournamentService(tournamentBaseURL)
+		if tournamentBaseURL != "" {
+			logger.Info("Discord tournament command handler initialized", "base_url", tournamentBaseURL)
+		} else {
+			logger.Info("Discord tournament command disabled (TOURNAMENT_BASE_URL not set)")
+		}
+
 		// Initialize party command handler
 		discordHandler.SetPartyService(configManager.GetPartyConfig)
 		cacheStore, cacheErr := partycache.NewCloudSavePartyCache(&adminGameRecordService, namespace)

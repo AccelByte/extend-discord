@@ -181,6 +181,71 @@ func main() {
 				},
 			},
 		},
+		{
+			Name:        "tournament",
+			Description: "Tournament commands",
+			Type:        1,
+			Options: []CommandOption{
+				{
+					Name:        "list",
+					Description: "List available tournaments",
+					Type:        1, // SUB_COMMAND
+				},
+				{
+					Name:        "info",
+					Description: "View tournament details",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "tournament_id", Description: "Tournament ID", Type: 3, Required: true},
+					},
+				},
+				{
+					Name:        "register",
+					Description: "Register for a tournament",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "tournament_id", Description: "Tournament ID to register for", Type: 3, Required: true},
+					},
+				},
+				{
+					Name:        "bracket",
+					Description: "View tournament bracket and matchups",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "tournament_id", Description: "Tournament ID", Type: 3, Required: true},
+					},
+				},
+				{
+					Name:        "create",
+					Description: "Create a new tournament (Admin only)",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "name", Description: "Tournament name", Type: 3, Required: true},
+						{Name: "max_participants", Description: "Maximum number of participants", Type: 4, Required: true},
+						{Name: "description", Description: "Tournament description", Type: 3},
+					},
+				},
+				{
+					Name:        "start",
+					Description: "Manage tournament lifecycle (Admin only)",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "tournament_id", Description: "Tournament ID", Type: 3, Required: true},
+						{Name: "action", Description: "Action: activate (open registration), begin (generate brackets), cancel", Type: 3, Required: true},
+					},
+				},
+				{
+					Name:        "result",
+					Description: "Submit a match result (Admin only)",
+					Type:        1,
+					Options: []CommandOption{
+						{Name: "tournament_id", Description: "Tournament ID", Type: 3, Required: true},
+						{Name: "match_id", Description: "Match ID (use /tournament bracket to find)", Type: 3, Required: true},
+						{Name: "winner", Description: "The winning user", Type: 6, Required: true},
+					},
+				},
+			},
+		},
 	}
 
 	payload, err := json.Marshal(commands)

@@ -25,8 +25,8 @@ type Manager struct {
 	leaderboardPostCfg *LeaderboardPostConfig
 	matchConfig        *MatchCloudSaveConfig
 	gameLaunchConfig   *GameLaunchCloudSaveConfig
-	partyConfig        *PartyCloudSaveConfig
-	clanSyncConfig     *ClanSyncCloudSaveConfig
+	partyConfig    *PartyCloudSaveConfig
+	clanSyncConfig *ClanSyncCloudSaveConfig
 	namespace          string
 	guildID            string
 	logger             *slog.Logger
