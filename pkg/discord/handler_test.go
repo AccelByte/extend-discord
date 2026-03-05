@@ -287,6 +287,35 @@ func TestHandler_MissingSignatureHeaders(t *testing.T) {
 	}
 }
 
+func TestHandleRequestDiscordSync_MissingUserID(t *testing.T) {
+	handler, err := NewHandler(testPublicKeyHex, testLogger())
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+
+	interaction := &Interaction{
+		ApplicationID: "app-id",
+		Token:         "token",
+	}
+
+	rr := httptest.NewRecorder()
+	handler.handleRequestDiscordSync(context.Background(), rr, interaction)
+
+	var response InteractionResponse
+	if err = json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	if response.Type != InteractionResponseTypeChannelMessageWithSource {
+		t.Fatalf("response.Type = %d, want %d", response.Type, InteractionResponseTypeChannelMessageWithSource)
+	}
+	if response.Data == nil || !strings.Contains(response.Data.Content, "Could not determine your Discord user ID.") {
+		t.Fatalf("response.Data.Content = %q, want missing user ID message", response.Data.Content)
+	}
+	if response.Data.Flags != MessageFlagEphemeral {
+		t.Fatalf("response.Data.Flags = %d, want %d", response.Data.Flags, MessageFlagEphemeral)
+	}
+}
+
 func TestHandler_UnknownCommand(t *testing.T) {
 	handler, err := NewHandler(testPublicKeyHex, testLogger())
 	if err != nil {
@@ -646,16 +675,6 @@ func TestHandler_PartyInviteSubcommandRoutes(t *testing.T) {
 func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 	// Set up a mock Discord API to capture the deferred response edit.
 	editCh := make(chan string, 1)
-	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			editCh <- body["content"]
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer mockDiscord.Close()
 
 	handler, err := NewHandler(testPublicKeyHex, testLogger())
 	if err != nil {
@@ -669,7 +688,21 @@ func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 	handler.partyConfigGetter = func() *config.PartyCloudSaveConfig {
 		return &config.PartyCloudSaveConfig{Enabled: true}
 	}
-	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", mockDiscord.URL)
+	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", "https://discord.example")
+	handler.discordClient.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				editCh <- body["content"]
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
 	handler.SetLinkHandler(NewLinkHandler(&LinkConfig{
 		ClientID:    "123456789012345678",
 		RedirectURI: "https://example.com/callback",
@@ -733,16 +766,6 @@ func TestHandler_PartyLeaveAuthRequiredReturnsOAuthButton(t *testing.T) {
 func TestHandler_PartyKickSelfKickMessage(t *testing.T) {
 	// Set up a mock Discord API to capture the deferred response edit.
 	editCh := make(chan string, 1)
-	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			editCh <- body["content"]
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer mockDiscord.Close()
 
 	handler, err := NewHandler(testPublicKeyHex, testLogger())
 	if err != nil {
@@ -759,7 +782,21 @@ func TestHandler_PartyKickSelfKickMessage(t *testing.T) {
 	handler.partyConfigGetter = func() *config.PartyCloudSaveConfig {
 		return &config.PartyCloudSaveConfig{Enabled: true}
 	}
-	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", mockDiscord.URL)
+	handler.discordClient = NewRoleClientWithBaseURL("test-bot-token", "https://discord.example")
+	handler.discordClient.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/messages/@original") {
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				editCh <- body["content"]
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
 
 	interaction := Interaction{
 		ID:            "123",

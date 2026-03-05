@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -65,5 +66,25 @@ func TestRoleClientDisconnectUserFromVoiceError(t *testing.T) {
 
 	if err := client.DisconnectUserFromVoice(context.Background(), "guild-1", "user-1"); err == nil {
 		t.Fatal("DisconnectUserFromVoice() expected error, got nil")
+	}
+}
+
+func TestNewRoleClient_DefaultTimeout(t *testing.T) {
+	client := NewRoleClient("bot-token")
+	if client.httpClient == nil {
+		t.Fatal("httpClient is nil")
+	}
+	if client.httpClient.Timeout != 10*time.Second {
+		t.Fatalf("httpClient.Timeout = %v, want %v", client.httpClient.Timeout, 10*time.Second)
+	}
+}
+
+func TestNewRoleClientWithBaseURL_DefaultTimeout(t *testing.T) {
+	client := NewRoleClientWithBaseURL("bot-token", "https://discord.example")
+	if client.httpClient == nil {
+		t.Fatal("httpClient is nil")
+	}
+	if client.httpClient.Timeout != 10*time.Second {
+		t.Fatalf("httpClient.Timeout = %v, want %v", client.httpClient.Timeout, 10*time.Second)
 	}
 }

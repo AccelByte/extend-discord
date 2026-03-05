@@ -346,18 +346,22 @@ func (h *Handler) handleLinkCommand(w http.ResponseWriter, interaction *Interact
 		return
 	}
 
-	// Generate the OAuth URL
-	oauthURL := h.linkHandler.GenerateOAuthURL(userID)
+	// Defer the response immediately so Discord doesn't time out.
+	h.sendDeferredEphemeralResponse(w)
 
-	h.logger.Info("generated OAuth URL for link command", "user_id", userID)
+	appID := interaction.ApplicationID
+	token := interaction.Token
 
-	// Send ephemeral message with link button
-	response := InteractionResponse{
-		Type: InteractionResponseTypeChannelMessageWithSource,
-		Data: &InteractionResponseData{
-			Content: "Click the button below to link your Discord account to your game account:",
-			Flags:   MessageFlagEphemeral,
-			Components: []Component{
+	go func() {
+		// Generate the OAuth URL
+		oauthURL := h.linkHandler.GenerateOAuthURL(userID)
+
+		h.logger.Info("generated OAuth URL for link command", "user_id", userID)
+
+		// Edit deferred response with link button
+		h.editDeferredResponseWithComponents(appID, token,
+			"Click the button below to link your Discord account to your game account:",
+			[]Component{
 				{
 					Type: ComponentTypeActionRow,
 					Components: []Component{
@@ -370,10 +374,8 @@ func (h *Handler) handleLinkCommand(w http.ResponseWriter, interaction *Interact
 					},
 				},
 			},
-		},
-	}
-
-	h.sendResponse(w, response)
+		)
+	}()
 }
 
 func (h *Handler) handleSyncRoleCommand(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -2538,12 +2540,17 @@ func (h *Handler) handleClanCommand(ctx context.Context, w http.ResponseWriter, 
 // handleRequestDiscordSync handles the /clan request-discord-sync subcommand.
 // Sends a deferred response immediately, then processes in background.
 func (h *Handler) handleRequestDiscordSync(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	discordUserID := extractDiscordUserID(interaction)
+	if discordUserID == "" {
+		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
+		return
+	}
+
 	// Respond immediately so Discord doesn't time out.
 	h.sendDeferredEphemeralResponse(w)
 
 	appID := interaction.ApplicationID
 	token := interaction.Token
-	discordUserID := interaction.Member.User.ID
 
 	go h.processRequestDiscordSync(appID, token, discordUserID)
 }
@@ -2712,14 +2719,20 @@ func (h *Handler) handleTournamentCommand(ctx context.Context, w http.ResponseWr
 	}
 }
 
-func (h *Handler) handleTournamentList(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+func (h *Handler) runTournamentUserCommand(
+	w http.ResponseWriter,
+	interaction *Interaction,
+	notConfiguredMessage string,
+	logAction string,
+	run func(ctx context.Context, client *tournament.Client, appID, token, userToken string),
+) {
 	discordUserID := extractDiscordUserID(interaction)
 	if discordUserID == "" {
 		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
 		return
 	}
 	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured. Please contact an administrator.")
+		h.sendEphemeralResponse(w, notConfiguredMessage)
 		return
 	}
 
@@ -2733,37 +2746,49 @@ func (h *Handler) handleTournamentList(ctx context.Context, w http.ResponseWrite
 
 		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
 		if err != nil {
-			h.logger.Error("failed to get user token for tournament list", "error", err, "discord_id", discordUserID)
+			h.logger.Error("failed to get user token for "+logAction, "error", err, "discord_id", discordUserID)
 			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
 			return
 		}
 
-		resp, err := client.ListTournaments(bgCtx, 0, 10, 0, userToken)
-		if err != nil {
-			h.logger.Error("failed to list tournaments", "error", err)
-			h.editDeferredResponse(appID, token, "Failed to fetch tournaments. Please try again later.")
-			return
-		}
-
-		if len(resp.Tournaments) == 0 {
-			h.editDeferredResponse(appID, token, "No tournaments found.")
-			return
-		}
-
-		var lines []string
-		for _, t := range resp.Tournaments {
-			lines = append(lines, fmt.Sprintf("**%s** — %s (%d/%d players)\nID: `%s`",
-				t.Name,
-				tournament.StatusName(t.Status),
-				t.CurrentParticipants,
-				t.MaxParticipants,
-				t.TournamentID,
-			))
-		}
-
-		message := fmt.Sprintf("**Tournaments** (%d total)\n\n%s", resp.TotalCount, strings.Join(lines, "\n\n"))
-		h.editDeferredResponse(appID, token, message)
+		run(bgCtx, client, appID, token, userToken)
 	}()
+}
+
+func (h *Handler) handleTournamentList(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured. Please contact an administrator.",
+		"tournament list",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			resp, err := client.ListTournaments(bgCtx, 0, 10, 0, userToken)
+			if err != nil {
+				h.logger.Error("failed to list tournaments", "error", err)
+				h.editDeferredResponse(appID, token, "Failed to fetch tournaments. Please try again later.")
+				return
+			}
+
+			if len(resp.Tournaments) == 0 {
+				h.editDeferredResponse(appID, token, "No tournaments found.")
+				return
+			}
+
+			var lines []string
+			for _, t := range resp.Tournaments {
+				lines = append(lines, fmt.Sprintf("**%s** — %s (%d/%d players)\nID: `%s`",
+					t.Name,
+					tournament.StatusName(t.Status),
+					t.CurrentParticipants,
+					t.MaxParticipants,
+					t.TournamentID,
+				))
+			}
+
+			message := fmt.Sprintf("**Tournaments** (%d total)\n\n%s", resp.TotalCount, strings.Join(lines, "\n\n"))
+			h.editDeferredResponse(appID, token, message)
+		},
+	)
 }
 
 func (h *Handler) handleTournamentInfo(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -2773,47 +2798,29 @@ func (h *Handler) handleTournamentInfo(ctx context.Context, w http.ResponseWrite
 		h.sendEphemeralResponse(w, "Please provide a tournament ID.")
 		return
 	}
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured. Please contact an administrator.")
-		return
-	}
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured. Please contact an administrator.",
+		"tournament info",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			t, err := client.GetTournament(bgCtx, tournamentID, userToken)
+			if err != nil {
+				h.logger.Error("failed to get tournament", "error", err, "tournament_id", tournamentID)
+				h.editDeferredResponse(appID, token, "Failed to fetch tournament. Check the ID and try again.")
+				return
+			}
 
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
-
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament info", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		t, err := client.GetTournament(bgCtx, tournamentID, userToken)
-		if err != nil {
-			h.logger.Error("failed to get tournament", "error", err, "tournament_id", tournamentID)
-			h.editDeferredResponse(appID, token, "Failed to fetch tournament. Check the ID and try again.")
-			return
-		}
-
-		message := fmt.Sprintf(
-			"**%s**\n%s\n\n**Status:** %s\n**Players:** %d / %d\n**ID:** `%s`",
-			t.Name, t.Description,
-			tournament.StatusName(t.Status),
-			t.CurrentParticipants, t.MaxParticipants,
-			t.TournamentID,
-		)
-		h.editDeferredResponse(appID, token, message)
-	}()
+			message := fmt.Sprintf(
+				"**%s**\n%s\n\n**Status:** %s\n**Players:** %d / %d\n**ID:** `%s`",
+				t.Name, t.Description,
+				tournament.StatusName(t.Status),
+				t.CurrentParticipants, t.MaxParticipants,
+				t.TournamentID,
+			)
+			h.editDeferredResponse(appID, token, message)
+		},
+	)
 }
 
 func (h *Handler) handleTournamentRegister(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -2824,44 +2831,47 @@ func (h *Handler) handleTournamentRegister(ctx context.Context, w http.ResponseW
 		return
 	}
 
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
+	// Resolve Discord display name to use as fallback if the API response lacks one.
+	discordDisplayName := ""
+	if interaction.Member != nil && interaction.Member.User != nil {
+		discordDisplayName = interaction.Member.User.GlobalName
+		if discordDisplayName == "" {
+			discordDisplayName = interaction.Member.User.Username
+		}
+	} else if interaction.User != nil {
+		discordDisplayName = interaction.User.GlobalName
+		if discordDisplayName == "" {
+			discordDisplayName = interaction.User.Username
+		}
 	}
 
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured. Please contact an administrator.")
-		return
-	}
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured. Please contact an administrator.",
+		"tournament registration",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			participant, err := client.Register(bgCtx, tournamentID, userToken)
+			if err != nil {
+				h.logger.Error("failed to register for tournament", "error", err, "tournament_id", tournamentID)
+				h.editDeferredResponse(appID, token, tournamentErrorMessage("Registration failed.", err))
+				return
+			}
 
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
+			playerName := participant.DisplayName
+			if playerName == "" {
+				playerName = participant.Username
+			}
+			if playerName == "" {
+				playerName = discordDisplayName
+			}
 
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament registration", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		participant, err := client.Register(bgCtx, tournamentID, userToken)
-		if err != nil {
-			h.logger.Error("failed to register for tournament", "error", err, "tournament_id", tournamentID)
-			h.editDeferredResponse(appID, token, tournamentErrorMessage("Registration failed.", err))
-			return
-		}
-
-		h.editDeferredResponse(appID, token, fmt.Sprintf(
-			"Successfully registered for the tournament!\nPlayer: **%s**\nTournament ID: `%s`",
-			participant.DisplayName, tournamentID,
-		))
-	}()
+			h.editDeferredResponse(appID, token, fmt.Sprintf(
+				"Successfully registered for the tournament!\nPlayer: **%s**\nTournament ID: `%s`",
+				playerName, tournamentID,
+			))
+		},
+	)
 }
 
 func (h *Handler) handleTournamentBracket(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -2871,97 +2881,132 @@ func (h *Handler) handleTournamentBracket(ctx context.Context, w http.ResponseWr
 		h.sendEphemeralResponse(w, "Please provide a tournament ID.")
 		return
 	}
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured. Please contact an administrator.")
-		return
-	}
-
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
-
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament bracket", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		resp, err := client.GetMatches(bgCtx, tournamentID, userToken)
-		if err != nil {
-			h.logger.Error("failed to get matches", "error", err, "tournament_id", tournamentID)
-			h.editDeferredResponse(appID, token, "Failed to fetch bracket. Check the ID and try again.")
-			return
-		}
-
-		if len(resp.Matches) == 0 {
-			h.editDeferredResponse(appID, token, "No matches found. The tournament may not have started yet.")
-			return
-		}
-
-		// Group matches by round
-		rounds := make(map[int32][]tournament.Match)
-		maxRound := int32(0)
-		for _, m := range resp.Matches {
-			rounds[m.Round] = append(rounds[m.Round], m)
-			if m.Round > maxRound {
-				maxRound = m.Round
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured. Please contact an administrator.",
+		"tournament bracket",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			resp, err := client.GetMatches(bgCtx, tournamentID, userToken)
+			if err != nil {
+				h.logger.Error("failed to get matches", "error", err, "tournament_id", tournamentID)
+				h.editDeferredResponse(appID, token, "Failed to fetch bracket. Check the ID and try again.")
+				return
 			}
-		}
 
-		var lines []string
-		for round := int32(1); round <= maxRound; round++ {
-			roundLabel := fmt.Sprintf("Round %d", round)
-			if round == maxRound {
-				roundLabel = "Final"
+			if len(resp.Matches) == 0 {
+				h.editDeferredResponse(appID, token, "No matches found. The tournament may not have started yet.")
+				return
 			}
-			lines = append(lines, fmt.Sprintf("**— %s —**", roundLabel))
 
-			for _, m := range rounds[round] {
-				p1Name := "TBD"
-				p2Name := "TBD"
-				if m.Participant1 != nil && m.Participant1.DisplayName != "" {
-					p1Name = m.Participant1.DisplayName
-				}
-				if m.Participant2 != nil && m.Participant2.DisplayName != "" {
-					p2Name = m.Participant2.DisplayName
-				}
-
-				result := tournament.MatchStatusName(m.Status)
-				if m.Status == 3 && m.Winner != "" {
-					winnerName := m.Winner
-					if m.Participant1 != nil && m.Participant1.UserID == m.Winner {
-						winnerName = m.Participant1.DisplayName
-					} else if m.Participant2 != nil && m.Participant2.UserID == m.Winner {
-						winnerName = m.Participant2.DisplayName
+			// Collect unique participant user IDs that need name resolution
+			nameCache := make(map[string]string)
+			for _, m := range resp.Matches {
+				for _, p := range []*tournament.TournamentParticipant{m.Participant1, m.Participant2} {
+					if p != nil && p.UserID != "" && p.DisplayName == "" && p.Username == "" {
+						nameCache[p.UserID] = "" // mark for resolution
 					}
-					result = fmt.Sprintf("Winner: **%s**", winnerName)
 				}
-
-				matchIDShort := m.MatchID
-				if len(matchIDShort) > 8 {
-					matchIDShort = matchIDShort[:8]
-				}
-				lines = append(lines, fmt.Sprintf("`%s` %s vs %s — %s", matchIDShort, p1Name, p2Name, result))
 			}
-			lines = append(lines, "")
-		}
 
-		message := fmt.Sprintf("**Tournament Bracket**\nID: `%s`\n\n%s", tournamentID, strings.Join(lines, "\n"))
-		if len(message) > 1900 {
-			message = message[:1900] + "\n... (truncated)"
-		}
-		h.editDeferredResponse(appID, token, message)
-	}()
+			// Resolve names: try Discord mention first, fall back to AGS display name
+			for userID := range nameCache {
+				// Try to get Discord ID for a mention
+				discordID, err := h.iamClient.GetUserDiscordID(bgCtx, userID)
+				if err != nil {
+					h.logger.Warn("failed to get Discord ID for bracket", "user_id", userID, "error", err)
+				}
+				if discordID != "" {
+					nameCache[userID] = fmt.Sprintf("<@%s>", discordID)
+					continue
+				}
+
+				// Fall back to AGS display name
+				user, err := h.iamClient.GetUserByID(bgCtx, userID)
+				if err != nil {
+					h.logger.Warn("failed to resolve user for bracket", "user_id", userID, "error", err)
+					continue
+				}
+				if user != nil {
+					if user.UniqueDisplayName != "" {
+						nameCache[userID] = user.UniqueDisplayName
+					} else if user.DisplayName != nil && *user.DisplayName != "" {
+						nameCache[userID] = *user.DisplayName
+					} else if user.UserName != "" {
+						nameCache[userID] = user.UserName
+					}
+				}
+			}
+
+			// participantDisplayName returns the best available name for a participant.
+			participantDisplayName := func(p *tournament.TournamentParticipant) string {
+				if p == nil || p.UserID == "" {
+					return "TBD"
+				}
+				if p.DisplayName != "" {
+					return p.DisplayName
+				}
+				if p.Username != "" {
+					return p.Username
+				}
+				if resolved, ok := nameCache[p.UserID]; ok && resolved != "" {
+					return resolved
+				}
+				if len(p.UserID) > 8 {
+					return p.UserID[:8] + "..."
+				}
+				return p.UserID
+			}
+
+			// Group matches by round
+			rounds := make(map[int32][]tournament.Match)
+			maxRound := int32(0)
+			for _, m := range resp.Matches {
+				rounds[m.Round] = append(rounds[m.Round], m)
+				if m.Round > maxRound {
+					maxRound = m.Round
+				}
+			}
+
+			var lines []string
+			for round := int32(1); round <= maxRound; round++ {
+				roundLabel := fmt.Sprintf("Round %d", round)
+				if round == maxRound {
+					roundLabel = "Final"
+				}
+				lines = append(lines, fmt.Sprintf("**— %s —**", roundLabel))
+
+				for _, m := range rounds[round] {
+					p1Name := participantDisplayName(m.Participant1)
+					p2Name := participantDisplayName(m.Participant2)
+
+					result := tournament.MatchStatusName(m.Status)
+					if m.Status == 3 && m.Winner != "" {
+						winnerName := m.Winner
+						if m.Participant1 != nil && m.Participant1.UserID == m.Winner {
+							winnerName = participantDisplayName(m.Participant1)
+						} else if m.Participant2 != nil && m.Participant2.UserID == m.Winner {
+							winnerName = participantDisplayName(m.Participant2)
+						}
+						result = fmt.Sprintf("Winner: **%s**", winnerName)
+					}
+
+					matchIDShort := m.MatchID
+					if len(matchIDShort) > 8 {
+						matchIDShort = matchIDShort[:8]
+					}
+					lines = append(lines, fmt.Sprintf("`%s` %s vs %s — %s", matchIDShort, p1Name, p2Name, result))
+				}
+				lines = append(lines, "")
+			}
+
+			message := fmt.Sprintf("**Tournament Bracket**\nID: `%s`\n\n%s", tournamentID, strings.Join(lines, "\n"))
+			if len(message) > 1900 {
+				message = message[:1900] + "\n... (truncated)"
+			}
+			h.editDeferredResponse(appID, token, message)
+		},
+	)
 }
 
 func (h *Handler) handleTournamentCreate(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -2979,48 +3024,29 @@ func (h *Handler) handleTournamentCreate(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured.",
+		"tournament create",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			t, err := client.CreateTournament(bgCtx, &tournament.CreateTournamentRequest{
+				Name:            name,
+				Description:     description,
+				MaxParticipants: int32(maxParticipants),
+			}, userToken)
+			if err != nil {
+				h.logger.Error("failed to create tournament", "error", err)
+				h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to create tournament.", err))
+				return
+			}
 
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured.")
-		return
-	}
-
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
-
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament create", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		t, err := client.CreateTournament(bgCtx, &tournament.CreateTournamentRequest{
-			Name:            name,
-			Description:     description,
-			MaxParticipants: int32(maxParticipants),
-		}, userToken)
-		if err != nil {
-			h.logger.Error("failed to create tournament", "error", err)
-			h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to create tournament.", err))
-			return
-		}
-
-		h.editDeferredResponse(appID, token, fmt.Sprintf(
-			"Tournament created!\n**%s**\nID: `%s`\nMax Players: %d\n\nUse `/tournament start %s` to open registration and start.",
-			t.Name, t.TournamentID, t.MaxParticipants, t.TournamentID,
-		))
-	}()
+			h.editDeferredResponse(appID, token, fmt.Sprintf(
+				"Tournament created!\n**%s**\nID: `%s`\nMax Players: %d\n\nUse `/tournament start %s` to open registration and start.",
+				t.Name, t.TournamentID, t.MaxParticipants, t.TournamentID,
+			))
+		},
+	)
 }
 
 func (h *Handler) handleTournamentStart(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -3035,66 +3061,46 @@ func (h *Handler) handleTournamentStart(ctx context.Context, w http.ResponseWrit
 		h.sendEphemeralResponse(w, "Invalid action. Use `activate`, `begin`, or `cancel`.")
 		return
 	}
-
-	discordUserID := extractDiscordUserID(interaction)
-	if discordUserID == "" {
-		h.sendEphemeralResponse(w, "Could not determine your Discord user ID.")
-		return
-	}
-
-	if h.userTokenProvider == nil {
-		h.sendEphemeralResponse(w, "User authentication is not configured.")
-		return
-	}
-
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
-
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament start", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		switch action {
-		case "activate":
-			t, err := client.ActivateTournament(bgCtx, tournamentID, userToken)
-			if err != nil {
-				h.logger.Error("failed to activate tournament", "error", err)
-				h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to activate tournament.", err))
-				return
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured.",
+		"tournament start",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			switch action {
+			case "activate":
+				t, err := client.ActivateTournament(bgCtx, tournamentID, userToken)
+				if err != nil {
+					h.logger.Error("failed to activate tournament", "error", err)
+					h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to activate tournament.", err))
+					return
+				}
+				h.editDeferredResponse(appID, token, fmt.Sprintf(
+					"Tournament **%s** is now open for registration!\nPlayers can use `/tournament register %s` to join.",
+					t.Name, t.TournamentID,
+				))
+			case "begin":
+				t, err := client.StartTournament(bgCtx, tournamentID, userToken)
+				if err != nil {
+					h.logger.Error("failed to start tournament", "error", err)
+					h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to start tournament.", err))
+					return
+				}
+				h.editDeferredResponse(appID, token, fmt.Sprintf(
+					"Tournament **%s** has started! Brackets generated with %d players.\nUse `/tournament bracket %s` to view matchups.",
+					t.Name, t.CurrentParticipants, t.TournamentID,
+				))
+			case "cancel":
+				t, err := client.CancelTournament(bgCtx, tournamentID, userToken)
+				if err != nil {
+					h.logger.Error("failed to cancel tournament", "error", err)
+					h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to cancel tournament.", err))
+					return
+				}
+				h.editDeferredResponse(appID, token, fmt.Sprintf("Tournament **%s** has been cancelled.", t.Name))
 			}
-			h.editDeferredResponse(appID, token, fmt.Sprintf(
-				"Tournament **%s** is now open for registration!\nPlayers can use `/tournament register %s` to join.",
-				t.Name, t.TournamentID,
-			))
-		case "begin":
-			t, err := client.StartTournament(bgCtx, tournamentID, userToken)
-			if err != nil {
-				h.logger.Error("failed to start tournament", "error", err)
-				h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to start tournament.", err))
-				return
-			}
-			h.editDeferredResponse(appID, token, fmt.Sprintf(
-				"Tournament **%s** has started! Brackets generated with %d players.\nUse `/tournament bracket %s` to view matchups.",
-				t.Name, t.CurrentParticipants, t.TournamentID,
-			))
-		case "cancel":
-			t, err := client.CancelTournament(bgCtx, tournamentID, userToken)
-			if err != nil {
-				h.logger.Error("failed to cancel tournament", "error", err)
-				h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to cancel tournament.", err))
-				return
-			}
-			h.editDeferredResponse(appID, token, fmt.Sprintf("Tournament **%s** has been cancelled.", t.Name))
-		}
-	}()
+		},
+	)
 }
 
 func (h *Handler) handleTournamentResult(ctx context.Context, w http.ResponseWriter, interaction *Interaction) {
@@ -3118,49 +3124,41 @@ func (h *Handler) handleTournamentResult(ctx context.Context, w http.ResponseWri
 		h.sendEphemeralResponse(w, "User authentication is not configured.")
 		return
 	}
+	h.runTournamentUserCommand(
+		w,
+		interaction,
+		"User authentication is not configured.",
+		"tournament result",
+		func(bgCtx context.Context, client *tournament.Client, appID, token, userToken string) {
+			winnerUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", winnerDiscordID)
+			if err != nil || winnerUser == nil || winnerUser.UserID == nil {
+				h.editDeferredResponse(appID, token, fmt.Sprintf("Could not resolve <@%s> to a game account. They need to use /link first.", winnerDiscordID))
+				return
+			}
 
-	h.sendDeferredEphemeralResponse(w)
-	appID := interaction.ApplicationID
-	token := interaction.Token
+			if err := client.AdminSubmitResult(bgCtx, tournamentID, matchID, *winnerUser.UserID, userToken); err != nil {
+				h.logger.Error("failed to submit match result", "error", err)
+				h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to submit result.", err))
+				return
+			}
 
-	go func() {
-		bgCtx := context.Background()
-		client := tournament.NewClient(h.tournamentBaseURL, os.Getenv("AB_NAMESPACE"))
-
-		winnerUser, err := h.iamClient.GetUserByPlatformUserID(bgCtx, "discord", winnerDiscordID)
-		if err != nil || winnerUser == nil || winnerUser.UserID == nil {
-			h.editDeferredResponse(appID, token, fmt.Sprintf("Could not resolve <@%s> to a game account. They need to use /link first.", winnerDiscordID))
-			return
-		}
-
-		userToken, err := h.getUserAccessTokenByDiscordID(bgCtx, discordUserID)
-		if err != nil {
-			h.logger.Error("failed to get user token for tournament result", "error", err, "discord_id", discordUserID)
-			h.editDeferredResponse(appID, token, "Your account is not linked. Use /link first.")
-			return
-		}
-
-		if err := client.AdminSubmitResult(bgCtx, tournamentID, matchID, *winnerUser.UserID, userToken); err != nil {
-			h.logger.Error("failed to submit match result", "error", err)
-			h.editDeferredResponse(appID, token, tournamentErrorMessage("Failed to submit result.", err))
-			return
-		}
-
-		h.editDeferredResponse(appID, token, fmt.Sprintf(
-			"Match result submitted! Winner: <@%s>\nMatch: `%s`",
-			winnerDiscordID, matchID,
-		))
-	}()
+			h.editDeferredResponse(appID, token, fmt.Sprintf(
+				"Match result submitted! Winner: <@%s>\nMatch: `%s`",
+				winnerDiscordID, matchID,
+			))
+		},
+	)
 }
 
 func tournamentErrorMessage(fallback string, err error) string {
 	var apiErr *tournament.APIError
 	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == 409 || strings.Contains(strings.ToLower(apiErr.Body), "already registered") {
+			return "You are already registered for this tournament."
+		}
 		switch apiErr.StatusCode {
 		case 404:
 			return "Tournament or match not found. Please check the ID."
-		case 409:
-			return "You are already registered for this tournament."
 		case 400:
 			return "Invalid request. Please check your input."
 		case 403:

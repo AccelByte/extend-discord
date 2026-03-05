@@ -5,13 +5,20 @@
 package tournament
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestListTournaments(t *testing.T) {
 	expected := ListTournamentsResponse{
@@ -22,20 +29,30 @@ func TestListTournaments(t *testing.T) {
 		TotalCount: 2,
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("expected GET, got %s", r.Method)
-		}
-		if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments" {
-			t.Errorf("unexpected path: %s", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(expected)
-	}))
-	defer srv.Close()
-
-	client := NewClient(srv.URL, "test-ns")
-	resp, err := client.ListTournaments(context.Background(), 0, 0, 0)
+	client := NewClient("https://tournament.example", "test-ns")
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet {
+				t.Errorf("expected GET, got %s", r.Method)
+			}
+			if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments" {
+				t.Errorf("unexpected path: %s", got)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer my-token" {
+				t.Errorf("expected Authorization header 'Bearer my-token', got %q", got)
+			}
+			payload, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	resp, err := client.ListTournaments(context.Background(), 0, 0, 0, "my-token")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -64,20 +81,30 @@ func TestGetTournament(t *testing.T) {
 		},
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("expected GET, got %s", r.Method)
-		}
-		if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments/tour-123" {
-			t.Errorf("unexpected path: %s", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(expected)
-	}))
-	defer srv.Close()
-
-	client := NewClient(srv.URL, "test-ns")
-	tournament, err := client.GetTournament(context.Background(), "tour-123")
+	client := NewClient("https://tournament.example", "test-ns")
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet {
+				t.Errorf("expected GET, got %s", r.Method)
+			}
+			if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments/tour-123" {
+				t.Errorf("unexpected path: %s", got)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer my-token" {
+				t.Errorf("expected Authorization header 'Bearer my-token', got %q", got)
+			}
+			payload, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	tournament, err := client.GetTournament(context.Background(), "tour-123", "my-token")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -103,23 +130,30 @@ func TestRegister(t *testing.T) {
 		},
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("expected POST, got %s", r.Method)
-		}
-		if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments/tour-123/register" {
-			t.Errorf("unexpected path: %s", got)
-		}
-		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer my-token" {
-			t.Errorf("expected Authorization header 'Bearer my-token', got %q", authHeader)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(expected)
-	}))
-	defer srv.Close()
-
-	client := NewClient(srv.URL, "test-ns")
+	client := NewClient("https://tournament.example", "test-ns")
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost {
+				t.Errorf("expected POST, got %s", r.Method)
+			}
+			if got := r.URL.Path; got != "/v1/public/namespace/test-ns/tournaments/tour-123/register" {
+				t.Errorf("unexpected path: %s", got)
+			}
+			authHeader := r.Header.Get("Authorization")
+			if authHeader != "Bearer my-token" {
+				t.Errorf("expected Authorization header 'Bearer my-token', got %q", authHeader)
+			}
+			payload, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
 	participant, err := client.Register(context.Background(), "tour-123", "my-token")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -136,14 +170,17 @@ func TestRegister(t *testing.T) {
 }
 
 func TestAPIError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error":"tournament not found"}`))
-	}))
-	defer srv.Close()
-
-	client := NewClient(srv.URL, "test-ns")
-	_, err := client.GetTournament(context.Background(), "nonexistent")
+	client := NewClient("https://tournament.example", "test-ns")
+	client.httpClient = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"error":"tournament not found"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	_, err := client.GetTournament(context.Background(), "nonexistent", "my-token")
 	if err == nil {
 		t.Fatal("expected error for 404 response, got nil")
 	}
