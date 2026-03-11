@@ -79,7 +79,7 @@ Once linked, the service automatically:
 
 > **Warning**: On AGS Shared Cloud environments, the `/link` command **only works when deployed to AGS**. Running locally will result in CORS errors during the OAuth callback because the AGS login page cannot redirect back to localhost.
 >
-> Other commands (`/sync-role`, `/rank`, `/versus`, `/match`, `/party create|join|leave|kick|invite`) work locally.
+> Other commands (`/sync-role`, `/rank`, `/versus`, `/match`, `/party create|join|leave|kick|invite`, `/tournament`) work locally.
 
 ### Local Development (Private Cloud)
 

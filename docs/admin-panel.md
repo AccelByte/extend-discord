@@ -153,6 +153,46 @@ Each key becomes a button labeled "Launch from \<Key\>". Example configurations:
 - `steam` → `steam://run/480`
 - `epic` → `com.epicgames.launcher://app/bytewars`
 
+### Clan Discord Sync
+
+Manage clan Discord sync requests submitted by clan leaders via `/clan request-discord-sync`.
+
+| Field | Description |
+|-------|-------------|
+| Max Synced Clans | Budget limit for approved clan syncs (default: 50) |
+| Budget Remaining | How many more clans can be approved |
+
+The page shows requests grouped by status with tabs for **Pending**, **Approved**, **Rejected**, and **Revoked**.
+
+#### Pending Requests
+
+Each pending request shows the clan name, member count, join type, and requester. Actions:
+
+| Action | Effect |
+|--------|--------|
+| **Approve** | Creates a Discord role "Clan · \<name\>" and assigns it to all linked clan members |
+| **Reject** | Rejects the request with an optional reason |
+
+#### Approved Requests
+
+Approved clans show the linked Discord role. Actions:
+
+| Action | Effect |
+|--------|--------|
+| **Revoke** | Deletes the Discord role from Discord (removing it from all members) and marks the request as revoked |
+
+Rejected and revoked requests can be re-submitted by the clan leader.
+
+#### Configuration Storage
+
+Clan sync state is stored in a separate CloudSave game record with key `extend-discord-clan-sync`. See [Configuration](./configuration.md#clan-sync-configuration) for the record structure.
+
+### Tournament Configuration
+
+Configure tournament features in the admin panel. Tournament commands require the `TOURNAMENT_BASE_URL` environment variable to be set.
+
+See [/tournament command documentation](./commands/tournament.md) for full details.
+
 ## Configuration Persistence
 
 All configuration is stored in AGS CloudSave as a game record with key `extend-discord-config`. Changes are saved immediately and propagated to the running service.

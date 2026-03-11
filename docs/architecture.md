@@ -31,6 +31,7 @@ flowchart LR
 | Task Scheduler | `pkg/taskscheduler/` | Handles scheduled tasks from AGS Extend Task Scheduler (routes by task name) |
 | Leaderboard | `pkg/leaderboard/` | Posts leaderboard rankings to Discord channels |
 | Config Manager | `pkg/config/` | CloudSave-based configuration management |
+| Tournament | `pkg/tournament/` | Tournament API client (list, register, bracket, admin lifecycle) |
 | AGS Clients | `pkg/ags/` | AccelByte service clients (IAM, Sessions, Statistics, etc.) |
 
 ### Key Files
@@ -45,6 +46,7 @@ flowchart LR
 | `pkg/taskscheduler/handler.go` | Scheduled task routing and execution |
 | `pkg/leaderboard/service.go` | Leaderboard fetching and Discord posting |
 | `pkg/config/manager.go` | CloudSave configuration refresh |
+| `pkg/tournament/client.go` | Tournament API client and types |
 
 ## Port Configuration
 
@@ -143,6 +145,55 @@ sequenceDiagram
 
     Service->>AGS: Join party by code as user
     Service->>Discord: Update invite message + voice handling
+```
+
+### Tournament
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Discord
+    participant Service
+    participant CloudSave
+    participant TournamentAPI
+
+    User->>Discord: /tournament <subcommand>
+    Discord->>Service: Interaction webhook
+    Service->>Discord: Deferred ephemeral response
+    Service->>CloudSave: Load encrypted AGS refresh token
+    CloudSave->>Service: Refresh token
+    Service->>Service: Exchange refresh token for access token
+    Service->>TournamentAPI: API call with user token
+    TournamentAPI->>Service: Response
+    Service->>Discord: Edit deferred response with result
+```
+
+### Clan Discord Sync
+
+```mermaid
+sequenceDiagram
+    participant Leader
+    participant Discord
+    participant Service
+    participant CloudSave
+    participant AGS Groups
+
+    Leader->>Discord: /clan request-discord-sync
+    Discord->>Service: Interaction webhook
+    Service->>Discord: Deferred ephemeral response
+    Service->>CloudSave: Get user refresh token
+    Service->>AGS Groups: Get user's group info (user token)
+    Service->>AGS Groups: Get group details + verify leader role
+    Service->>CloudSave: Save pending request (clan-sync record)
+    Service->>Discord: "Sync requested, admin will review"
+
+    Note over Service: Admin approves via Admin Panel
+
+    Service->>Discord: Create "Clan · [name]" role
+    Service->>AGS Groups: List clan member user IDs
+    loop Each linked member
+        Service->>Discord: Assign clan role
+    end
 ```
 
 ### Task Scheduler (Scheduled Leaderboard Post)

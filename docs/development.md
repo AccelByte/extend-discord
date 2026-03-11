@@ -65,6 +65,7 @@ The recommended development environment uses VS Code Dev Containers or GitHub Co
 │   ├── service/               # gRPC service implementation
 │   ├── storage/               # Storage abstraction
 │   ├── taskscheduler/         # Scheduled task handler (routes by task name)
+│   ├── tournament/            # Tournament API client and types
 │   └── web/                   # Embedded web assets
 ├── web/                       # Admin panel frontend (React/Vite)
 └── docs/                      # Documentation

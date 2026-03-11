@@ -73,6 +73,7 @@ In the AGS Admin Portal, go to your app's **Environment Configuration** section.
 | `DISCORD_REDIRECT_URI` | `<Service URL><BASE_PATH>/link/callback` |
 | `BASE_PATH` | `/discord` (or your preferred path) |
 | `STUDIO_ADMIN_ROLE_ID` | AGS role ID for admin access (see below) |
+| `TOURNAMENT_BASE_URL` | Base URL of the Tournament API service (optional, enables `/tournament` commands) |
 
 ### Finding STUDIO_ADMIN_ROLE_ID
 
@@ -119,6 +120,7 @@ Register your slash commands with the Discord API. You can use the Discord Devel
 | `/versus` | CHAT_INPUT | Option: `opponent` (USER type) |
 | `/match` | CHAT_INPUT | Options: `user1`-`user10` (USER type) |
 | `/party` | CHAT_INPUT | Subcommands: `create`, `join`, `leave`, `kick`, `invite` |
+| `/tournament` | CHAT_INPUT | Subcommands: `list`, `info`, `register`, `bracket`, `create`, `start`, `result` |
 
 ### Example: Register commands via curl
 
@@ -136,6 +138,32 @@ curl -X PUT \
       {"name": "leave", "description": "Leave your current party", "type": 1},
       {"name": "kick", "description": "Kick a user from your party (Leader only)", "type": 1},
       {"name": "invite", "description": "Invite a user to your current party (Leader only)", "type": 1}
+    ]},
+    {"name": "tournament", "description": "Tournament commands", "options": [
+      {"name": "list", "description": "List available tournaments", "type": 1},
+      {"name": "info", "description": "View tournament details", "type": 1, "options": [
+        {"name": "tournament_id", "description": "Tournament ID", "type": 3, "required": true}
+      ]},
+      {"name": "register", "description": "Register for a tournament", "type": 1, "options": [
+        {"name": "tournament_id", "description": "Tournament ID to register for", "type": 3, "required": true}
+      ]},
+      {"name": "bracket", "description": "View tournament bracket and matchups", "type": 1, "options": [
+        {"name": "tournament_id", "description": "Tournament ID", "type": 3, "required": true}
+      ]},
+      {"name": "create", "description": "Create a new tournament (Admin only)", "type": 1, "options": [
+        {"name": "name", "description": "Tournament name", "type": 3, "required": true},
+        {"name": "max_participants", "description": "Maximum number of participants", "type": 4, "required": true},
+        {"name": "description", "description": "Tournament description", "type": 3}
+      ]},
+      {"name": "start", "description": "Manage tournament lifecycle (Admin only)", "type": 1, "options": [
+        {"name": "tournament_id", "description": "Tournament ID", "type": 3, "required": true},
+        {"name": "action", "description": "Action: activate, begin, or cancel", "type": 3, "required": true}
+      ]},
+      {"name": "result", "description": "Submit a match result (Admin only)", "type": 1, "options": [
+        {"name": "tournament_id", "description": "Tournament ID", "type": 3, "required": true},
+        {"name": "match_id", "description": "Match ID", "type": 3, "required": true},
+        {"name": "winner", "description": "The winning user", "type": 6, "required": true}
+      ]}
     ]},
     ...
   ]'
@@ -170,6 +198,7 @@ curl -X PUT \
    - Rank command settings
    - Match session templates
    - Party configuration (`/party create`, `/party join`, `/party leave`, `/party kick`, `/party invite`)
+4. If using tournaments, set `TOURNAMENT_BASE_URL` in environment variables
 
 ## Verification
 
@@ -178,7 +207,8 @@ curl -X PUT \
 3. Verify account linking in AGS
 4. Test `/sync-role` to verify role assignment
 5. Test `/party` flows (`create`, `join`, `leave`, `kick`, `invite`) including consent re-trigger when refresh token is missing
-6. Check admin panel access
+6. Test `/tournament` commands (if `TOURNAMENT_BASE_URL` is configured): `list`, `register`, `bracket`
+7. Check admin panel access
 
 ## Troubleshooting
 

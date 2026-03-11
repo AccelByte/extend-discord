@@ -30,6 +30,7 @@
 | `BASE_PATH` | `/discord` | URL base path for all endpoints |
 | `PLUGIN_GRPC_SERVER_AUTH_ENABLED` | `true` | Enable/disable gRPC auth validation |
 | `REGISTRATION_USERNAME_REQUIRED` | `false` | Require username during account registration |
+| `TOURNAMENT_BASE_URL` | - | Base URL of the Tournament API service (enables `/tournament` commands) |
 
 ### Admin Panel Settings
 
@@ -55,6 +56,9 @@
 | `ADMIN:NAMESPACE:{namespace}:STATITEM` | Read |
 | `NAMESPACE:{namespace}:SESSION:GAME` | Create, Read, Update |
 | `ADMIN:NAMESPACE:{namespace}:SESSION:PARTY` | Read |
+| `ADMIN:NAMESPACE:{namespace}:GROUP` | Read |
+| `ADMIN:NAMESPACE:{namespace}:GROUP:*:MEMBER` | Read |
+| `ADMIN:NAMESPACE:{namespace}:GROUP:CONFIGURATION` | Read |
 
 ### For AGS Shared Cloud
 
@@ -69,6 +73,9 @@
 | Session > Game Session | ✓ | ✓ | ✓ | |
 | Session > Party | ✓ | | | |
 | Statistics > User's Statistics Value | ✓ | | | |
+| Group > Group | ✓ | | | |
+| Group > Group Member | ✓ | | | |
+| Group > Group Configuration | ✓ | | | |
 
 ## CloudSave Configuration
 
@@ -111,6 +118,46 @@ Configuration is stored in CloudSave under the game record key `extend-discord-c
   }
 }
 ```
+
+## Clan Sync Configuration
+
+Clan sync state is stored in a separate CloudSave game record with key `extend-discord-clan-sync`.
+
+### Clan Sync Record Structure
+
+```json
+{
+  "max_synced_clans": 50,
+  "requests": [
+    {
+      "ab_group_id": "group-uuid",
+      "group_name": "My Clan",
+      "requester_ab_user_id": "user-uuid",
+      "requester_discord_id": "123456789",
+      "status": "pending",
+      "discord_role_id": "",
+      "reject_reason": "",
+      "requested_at": "2024-01-01T00:00:00Z",
+      "decided_at": "",
+      "decided_by": ""
+    }
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `max_synced_clans` | Maximum number of approved clan syncs (budget) |
+| `requests[].ab_group_id` | AGS Group ID |
+| `requests[].group_name` | Clan name at time of request |
+| `requests[].requester_ab_user_id` | AGS user ID of the requesting clan leader |
+| `requests[].requester_discord_id` | Discord user ID of the requesting clan leader |
+| `requests[].status` | `pending`, `approved`, `rejected`, or `revoked` |
+| `requests[].discord_role_id` | Discord role ID created on approval (cleared on revocation) |
+| `requests[].reject_reason` | Optional reason provided by admin on rejection |
+| `requests[].requested_at` | ISO 8601 timestamp of the request |
+| `requests[].decided_at` | ISO 8601 timestamp of admin decision |
+| `requests[].decided_by` | AGS user ID of the admin who approved/rejected/revoked |
 
 ## User Token Vault
 

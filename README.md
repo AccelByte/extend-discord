@@ -216,3 +216,5 @@ Then in Discord Developer Portal:
 | [/match](./docs/commands/match.md) | Admin-only multi-user match creation |
 | [/party create](./docs/commands/create-party.md) | Create an AGS party and invite users from Discord |
 | [/party join, /party leave, /party kick, /party invite](./docs/commands/party-join-leave-kick.md) | Join, leave, invite, and manage party members (leader-only kick/invite) |
+| [/clan request-discord-sync](./docs/commands/clan.md) | Request Discord role sync for your clan (leader only) |
+| [/tournament](./docs/commands/tournament.md) | Tournament management — list, register, brackets, and admin lifecycle |
