@@ -144,9 +144,10 @@ func (s *AuthService) HasAdminRole(user *iamclientmodels.ModelUserResponseV3) bo
 		return false
 	}
 
-	// First pass: look for exact namespace match
+	// First pass: look for exact namespace match or a namespace prefix that
+	// scopes the configured namespace, such as "game-" matching "game-dev".
 	for _, nsRole := range user.NamespaceRoles {
-		if nsRole.Namespace != nil && *nsRole.Namespace == namespace {
+		if nsRole.Namespace != nil && matchesNamespace(namespace, *nsRole.Namespace) {
 			if nsRole.RoleID != nil && *nsRole.RoleID == s.adminRoleID {
 				return true
 			}
@@ -163,6 +164,14 @@ func (s *AuthService) HasAdminRole(user *iamclientmodels.ModelUserResponseV3) bo
 	}
 
 	return false
+}
+
+func matchesNamespace(configuredNamespace, roleNamespace string) bool {
+	if roleNamespace == configuredNamespace {
+		return true
+	}
+
+	return strings.HasPrefix(configuredNamespace, roleNamespace)
 }
 
 // CheckAuth performs the full authentication check.
